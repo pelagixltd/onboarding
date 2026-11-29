@@ -124,6 +124,16 @@ $SpListName          = ""
 # XDR audit Log Analytics DCR (optional)
 $XdrDcrEndpoint      = ""
 $XdrDcrRuleId        = ""
+# Enterprise deployment (BL-104). All blank = the Business Premium / MSP deployment, unchanged.
+#   $CustomerConfigPath  local customer config.yaml (agent/config/customer.enterprise.example.yaml);
+#                        uploaded to the share as customer/config.yaml, and the agent starts on it
+#   $CustomerSecretFiles local slack-secret.json / jira-secret.json; uploaded to customer/ on the share
+#   $AssignManagedIdentity  $true = the container group gets a system-assigned identity (AWS entra_web_identity)
+#   $CloudflareApiToken  read-only Cloudflare token -> secure env var CLOUDFLARE_API_TOKEN (blank = not set)
+$CustomerConfigPath    = ""
+$CustomerSecretFiles   = @()
+$AssignManagedIdentity = $false
+$CloudflareApiToken    = ""
 
 # ----- load customer config -----
 if (-not (Test-Path $ConfigFile)) {
@@ -163,6 +173,25 @@ if (-not $StorageAccount)   { throw "StorageAccount is required (config file)." 
 if (-not $ResourceGroup)    { throw "ResourceGroup is required (config file)." }
 if (-not $StorageResourceGroup) { $StorageResourceGroup = $ResourceGroup }
 
+# Enterprise files (BL-104): checked here, before any az call. Each file goes to customer/ on the
+# share under its own file name; the agent reads them by the absolute /app/config/audit/customer/ path.
+$CustomerUploads = New-Object System.Collections.Generic.List[object]
+$ConfigArg = "config/config.yaml"
+if ($CustomerConfigPath) {
+    if (-not (Test-Path -LiteralPath $CustomerConfigPath -PathType Leaf)) { throw "CustomerConfigPath not found: $CustomerConfigPath" }
+    $CustomerUploads.Add(@{ Local = (Resolve-Path -LiteralPath $CustomerConfigPath).Path; Remote = "customer/config.yaml" })
+    $ConfigArg = "/app/config/audit/customer/config.yaml"
+}
+foreach ($f in @($CustomerSecretFiles | Where-Object { $_ })) {
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "CustomerSecretFiles entry not found: $f" }
+    $leaf = Split-Path -Leaf $f
+    if ($leaf -eq "config.yaml") { throw "CustomerSecretFiles entry '$f' would overwrite customer/config.yaml; rename it." }
+    foreach ($u in $CustomerUploads) {
+        if ($u.Remote -eq "customer/$leaf") { throw "Two customer files are named '$leaf'; rename one." }
+    }
+    $CustomerUploads.Add(@{ Local = (Resolve-Path -LiteralPath $f).Path; Remote = "customer/$leaf" })
+}
+
 # License enforcement: warn (don't block) if the per-tenant token is missing - the
 # container fail-opens when url/token are blank, so this would silently disable licensing.
 if (-not $BootstrapToken -or -not $BootstrapUrl) {
@@ -184,6 +213,27 @@ $StorageKey = az storage account keys list `
     --resource-group $StorageResourceGroup `
     --account-name $StorageAccount `
     --query "[0].value" -o tsv
+
+# Upload the enterprise config and secret files to the share (BL-104). The key goes in the
+# environment of this process only (az reads AZURE_STORAGE_KEY), never on a command line.
+if ($CustomerUploads.Count -gt 0) {
+    Write-Host "==> Uploading $($CustomerUploads.Count) customer file(s) to share '$FileShare' (customer/) ..."
+    $env:AZURE_STORAGE_ACCOUNT = $StorageAccount
+    $env:AZURE_STORAGE_KEY     = $StorageKey
+    try {
+        az storage directory create --share-name $FileShare --name customer --output none
+        if ($LASTEXITCODE -ne 0) { throw "az storage directory create failed (exit code $LASTEXITCODE)." }
+        foreach ($u in $CustomerUploads) {
+            az storage file upload --share-name $FileShare --source $u.Local --path $u.Remote --output none
+            if ($LASTEXITCODE -ne 0) { throw "az storage file upload failed for $($u.Remote) (exit code $LASTEXITCODE)." }
+            Write-Host "    $($u.Remote)"
+        }
+    }
+    finally {
+        Remove-Item Env:AZURE_STORAGE_KEY -ErrorAction SilentlyContinue
+        Remove-Item Env:AZURE_STORAGE_ACCOUNT -ErrorAction SilentlyContinue
+    }
+}
 
 # Delete existing instance (ACI does not support in-place image updates)
 $existing = $null
@@ -237,6 +287,17 @@ if ($LogAnalyticsWorkspaceId -and $LogAnalyticsWorkspaceKey) {
 # pre-existing mismatch: audit data, including customer_facts.json, was
 # silently landing on ephemeral container storage instead of the persistent
 # Azure Files share).
+#
+# Two optional pieces are appended to the END of an existing manifest line (not added as lines of
+# their own), so a deployment that sets none of them renders the same manifest, byte for byte (BL-104):
+#   $identity      a system-assigned managed identity for the container group (ACI takes it at the
+#                  top level of the manifest). azidentity needs no extra env var for it: with none of
+#                  IDENTITY_ENDPOINT / MSI_ENDPOINT / IMDS_ENDPOINT set it uses the IMDS endpoint.
+#   $cloudflareEnv the Cloudflare read-only token, a secure env var, only when a token is set.
+$identity = ""
+if ($AssignManagedIdentity) { $identity = "`nidentity:`n  type: SystemAssigned" }
+$cloudflareEnv = ""
+if ($CloudflareApiToken) { $cloudflareEnv = "`n      - { name: CLOUDFLARE_API_TOKEN, secureValue: `"$CloudflareApiToken`" }" }
 $work = Join-Path ([IO.Path]::GetTempPath()) ("soc-agent-deploy-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 try {
@@ -244,7 +305,7 @@ try {
 apiVersion: 2019-12-01
 location: $Location
 name: $ContainerName
-type: Microsoft.ContainerInstance/containerGroups
+type: Microsoft.ContainerInstance/containerGroups$identity
 properties:
   osType: Linux
   restartPolicy: Always
@@ -258,7 +319,7 @@ $diagnostics
     properties:
       image: $Image
       resources: { requests: { cpu: $Cpu, memoryInGB: $Memory } }
-      command: ["/app/agent", "--config", "config/config.yaml", "--log-level", "$LogLevel"]
+      command: ["/app/agent", "--config", "$ConfigArg", "--log-level", "$LogLevel"]
       environmentVariables:
       - { name: SOC_CUSTOMER_ID, value: "$SocCustomerId" }
       - { name: SOC_CASE_BACKEND, value: "$SocCaseBackend" }
@@ -303,7 +364,7 @@ $diagnostics
       - { name: TEAMS_WEBHOOK_URL, secureValue: "$TeamsWebhookUrl" }
       - { name: VIRUSTOTAL_API_KEY, secureValue: "$VirusTotalApiKey" }
       - { name: ABUSEIPDB_API_KEY, secureValue: "$AbuseIpDbApiKey" }
-      - { name: IPINFO_TOKEN, secureValue: "$IpInfoToken" }
+      - { name: IPINFO_TOKEN, secureValue: "$IpInfoToken" }$cloudflareEnv
       volumeMounts:
       - { name: audit, mountPath: /app/config/audit }
   volumes:
@@ -335,6 +396,14 @@ $state = az container show `
 
 Write-Host "==> Status: $($state.state) - $($state.detailStatus)"
 if ($state.exitCode) { Write-Host "    Exit code: $($state.exitCode)" }
+
+if ($AssignManagedIdentity) {
+    # The AWS trust policy names this id as the token's `sub` claim (runbook: Enterprise Deploy to Container Instances).
+    $principalId = az container show --resource-group $ResourceGroup --name $ContainerName --query "identity.principalId" -o tsv
+    Write-Host ""
+    Write-Host "==> Managed identity principal id (the Entra token's sub claim): $principalId"
+    Write-Host "    Tenant id: $MsTenantId"
+}
 
 # Show startup logs
 Write-Host ""

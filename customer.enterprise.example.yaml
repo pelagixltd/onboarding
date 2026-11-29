@@ -1,0 +1,190 @@
+# ============================================================
+# EasySOC agent -- enterprise customer config (example, BL-104)
+# ============================================================
+# deploy-aci.ps1 uploads this file to the Azure Files share as customer/config.yaml
+# ($CustomerConfigPath in easysoc-deploy.config.ps1) and starts the agent with
+#   --config /app/config/audit/customer/config.yaml
+#
+# Three rules for this file:
+#   1. Paths are ABSOLUTE. A relative path resolves against the directory of THIS file
+#      (/app/config/audit/customer), where the image's own files are not. Files baked into
+#      the image live in /app/config; the share is mounted at /app/config/audit.
+#   2. No secret value is written here. A secret is a ${VAR} (a secure env var of the
+#      container, set by deploy-aci.ps1) or a JSON file on the share (slack-secret.json,
+#      jira-secret.json: $CustomerSecretFiles in easysoc-deploy.config.ps1).
+#   3. Every value below that is not a ${VAR} is a placeholder: replace it with the customer's.
+# ============================================================
+
+customer_id: "${SOC_CUSTOMER_ID}"
+case_backend: "${SOC_CASE_BACKEND:-xdr}"
+audience: enterprise
+
+# Files baked into the image (agent/Dockerfile copies them to /app/config).
+customer_context_sources: "/app/config/customer_context_sources.yaml"
+specialist_allowlists: "/app/config/specialist_ocsf_access.yaml"
+# Prompts come from the bootstrap endpoint (bootstrap: below). The disk path is read only
+# when no bootstrap url is set.
+prompts_dir: "/app/config/prompts"
+
+# Customer-tunable rules live on the share (same env vars deploy-aci.ps1 always sets).
+auto_close_patterns: "${AUTO_CLOSE_PATTERNS_PATH:-/app/config/audit/auto_close_patterns.yaml}"
+pre_enrichment_bundles: "${PRE_ENRICHMENT_BUNDLES_PATH:-/app/config/audit/pre_enrichment_bundles.yaml}"
+
+poll_interval_seconds: 5
+audit_log_dir: "/app/config/audit"
+
+harness:
+  decision_mode: llm
+
+investigation:
+  finish_on_question: true
+
+# ---------------------------------------------------------------------------
+# LLM (keys come from the container's secure env vars)
+# ---------------------------------------------------------------------------
+llm_backend: "${LLM_BACKEND:-anthropic}"
+
+anthropic:
+  api_key: "${ANTHROPIC_API_KEY}"
+  model: "claude-sonnet-4-6"
+  base_url: "${ANTHROPIC_BASE_URL}"
+
+azure_openai:
+  api_key: "${AZURE_OPENAI_API_KEY}"
+  endpoint: "${AZURE_OPENAI_ENDPOINT}"
+  deployment: "${AZURE_OPENAI_DEPLOYMENT:-gpt-5.4}"
+  model: "${AZURE_OPENAI_DEPLOYMENT:-gpt-5.4}"
+  api_version: "2024-12-01-preview"
+  api: "${AZURE_OPENAI_API:-}"
+  reasoning_effort: "${AZURE_OPENAI_REASONING_EFFORT:-}"
+
+# ---------------------------------------------------------------------------
+# Microsoft: SIEM, Graph, case backend (xdr). Same app registration for all three.
+# ---------------------------------------------------------------------------
+siem:
+  backend: "microsoft"
+  tenant_id: "${MS_TENANT_ID}"
+  client_id: "${MS_CLIENT_ID}"
+  client_secret: "${MS_CLIENT_SECRET}"
+  sentinel_workspace_id: "${MS_SENTINEL_WORKSPACE}"
+  max_results: 200
+  sweep_max_results: 100
+  timeout_seconds: 30
+  tenant_sku: "${SIEM_TENANT_SKU:-mde_sentinel}"
+
+microsoft:
+  tenant_id: "${MS_TENANT_ID}"
+  client_id: "${MS_CLIENT_ID}"
+  client_secret: "${MS_CLIENT_SECRET}"
+  subscription_id: "${MS_SUBSCRIPTION_ID}"
+
+xdr:
+  incident_filter: "status eq 'active'"
+  tag_prefix: "EasySOC"
+  audit_dcr_endpoint: "${XDR_DCR_ENDPOINT}"
+  audit_dcr_rule_id: "${XDR_DCR_RULE_ID}"
+
+sentinel:
+  tenant_id: "${MS_TENANT_ID}"
+  client_id: "${MS_CLIENT_ID}"
+  client_secret: "${MS_CLIENT_SECRET}"
+  subscription_id: "${MS_SUBSCRIPTION_ID}"
+  resource_group: "${MS_SENTINEL_RESOURCE_GROUP}"
+  workspace_name: "${MS_SENTINEL_WORKSPACE_NAME}"
+  workspace_id: "${MS_SENTINEL_WORKSPACE}"
+  tag_prefix: "EasySOC"
+  incident_filter: 'Status != "Closed"'
+  service_principal_object_id: "${MS_SENTINEL_SP_OBJECT_ID}"
+
+# ---------------------------------------------------------------------------
+# License and prompt delivery
+# ---------------------------------------------------------------------------
+bootstrap:
+  url: "${BOOTSTRAP_URL}"
+  token: "${BOOTSTRAP_TOKEN}"
+  license_check_mode: "per_investigation"
+  license_check_interval_seconds: 3600
+  grace_period_seconds: 900
+  tls_verify: "${BOOTSTRAP_TLS_VERIFY}"
+  timeout_seconds: 15
+  prompt_bundle_version: "latest"
+  signal_poll_seconds: 600
+
+telemetry:
+  issue_summary: true
+
+enrichment:
+  virustotal_api_key: "${VIRUSTOTAL_API_KEY}"
+  abuseipdb_api_key: "${ABUSEIPDB_API_KEY}"
+  ipinfo_token: "${IPINFO_TOKEN}"
+  timeout_seconds: 10
+
+# ---------------------------------------------------------------------------
+# Slack replaces the teams: block (no teams: block here, so no Teams card template).
+# secret_path: JSON file {"bot_token": "xoxb-..."} on the share, uploaded by deploy-aci.ps1
+# ($CustomerSecretFiles). diagnostic_channel_id is required (D-0098).
+# ---------------------------------------------------------------------------
+slack:
+  secret_path: "/app/config/audit/customer/slack-secret.json"
+  policy: per_pass
+  default_channel_id: "C0XXXXXXXXX"
+  diagnostic_channel_id: "C0YYYYYYYYY"
+  teams:
+    - name: example-team
+      channel_id: "C0ZZZZZZZZZ"
+      match:
+        tenant_ids: []
+        device_groups: ["Example-*"]
+        tags: []
+
+# ---------------------------------------------------------------------------
+# Jira holds the report of a case; Slack gets the message and the ticket link.
+# secret_path: JSON file {"email": "...", "api_token": "..."} (auth: api_token) on the share.
+# ---------------------------------------------------------------------------
+jira:
+  site_url: "https://example.atlassian.net"
+  project_key: "SOC"
+  issue_type: "Task"
+  auth: api_token
+  secret_path: "/app/config/audit/customer/jira-secret.json"
+  priority_by_severity:
+    high: High
+    medium: Medium
+    low: Low
+    informational: Lowest
+  labels:
+    - easysoc
+
+# ---------------------------------------------------------------------------
+# AWS side sources (read-only). No static keys. The container's system-assigned managed
+# identity ($AssignManagedIdentity = $true in easysoc-deploy.config.ps1) gets an Entra
+# token for `audience`; AWS exchanges it for the hub role, and each account assumes its own
+# read role from the hub role. The AWS side (OIDC provider, hub role, account roles) is a
+# one-time setup, see the runbook "Enterprise Deploy to Container Instances".
+# ---------------------------------------------------------------------------
+aws:
+  enabled: true
+  region: ap-southeast-1
+  credentials: entra_web_identity
+  web_identity:
+    role_arn: "arn:aws:iam::111122223333:role/example-hub-ro"
+    audience: "api://00000000-0000-0000-0000-000000000000"
+  org_trail:
+    log_group: "/aws/cloudtrail/example-org-trail"
+    role_arn: ""
+    profile: ""
+  accounts:
+    - { account_id: "123456789012", name: example-prod, role_arn: "arn:aws:iam::123456789012:role/example-ro", profile: "" }
+  max_window_hours: { cloudtrail_lookup: 168, eks_audit: 168, vpc_flow: 744, elb_access: 24, aws_log_group: 168 }
+  max_elb_objects: 3000
+  query_timeout_seconds: 600
+  cloudtrail_delivery_slack_minutes: 20
+
+# ---------------------------------------------------------------------------
+# Cloudflare (read-only token). $CloudflareApiToken in easysoc-deploy.config.ps1 becomes
+# the secure env var CLOUDFLARE_API_TOKEN. Remove this block when the customer has no zone.
+# ---------------------------------------------------------------------------
+cloudflare:
+  enabled: true
+  api_token: "${CLOUDFLARE_API_TOKEN}"
+  account_id: ""

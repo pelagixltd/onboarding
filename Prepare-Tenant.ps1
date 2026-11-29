@@ -537,6 +537,18 @@ $acrSection
 `$VirusTotalApiKey     = "$VirusTotalApiKey"
 `$AbuseIpDbApiKey      = "$AbuseIpDbApiKey"
 `$IpInfoToken          = "$IpInfoToken"
+
+# Enterprise deployment (BL-104) -- leave blank for a Business Premium / MSP deployment.
+# Local path of the customer config.yaml (agent/config/customer.enterprise.example.yaml).
+# deploy-aci.ps1 uploads it to the Azure Files share as customer/config.yaml and starts the agent on it.
+`$CustomerConfigPath    = ""
+# Local paths of the secret files that config names (slack-secret.json, jira-secret.json).
+# Uploaded to customer/ on the share. Example: @("C:\secrets\slack-secret.json", "C:\secrets\jira-secret.json")
+`$CustomerSecretFiles   = @()
+# `$true = the container group gets a system-assigned managed identity (aws.credentials: entra_web_identity).
+`$AssignManagedIdentity = `$false
+# Cloudflare read-only API token; becomes the secure env var CLOUDFLARE_API_TOKEN (blank = not set).
+`$CloudflareApiToken    = ""
 "@
     Set-Content -Path $ConfigOutPath -Value $configContent -Encoding UTF8
     return (Resolve-Path $ConfigOutPath).Path
