@@ -546,6 +546,7 @@ $acrSection
 # Uploaded to customer/ on the share. Example: @("C:\secrets\slack-secret.json", "C:\secrets\jira-secret.json")
 `$CustomerSecretFiles   = @()
 # `$true = the container group gets a system-assigned managed identity (aws.credentials: entra_web_identity).
+# AWS side: the OIDC provider and the hub role trust audience api://$AppId and the identity's principal id.
 `$AssignManagedIdentity = `$false
 # Cloudflare read-only API token; becomes the secure env var CLOUDFLARE_API_TOKEN (blank = not set).
 `$CloudflareApiToken    = ""
@@ -652,7 +653,7 @@ if ($DryRun) {
 # Step 4: app registration + service principal (idempotent)
 Write-Step "4/8" "Creating app registration '$AppName'"
 if ($DryRun) {
-    Write-Info "DRY RUN: would create app registration '$AppName' + service principal, add $($RequiredGraphPermissions.Count) Graph permissions, and grant admin consent."
+    Write-Info "DRY RUN: would create app registration '$AppName' + service principal, add $($RequiredGraphPermissions.Count) Graph permissions, set Application ID URI api://<appId>, and grant admin consent."
 } else {
     # List results are wrapped @(... | ForEach-Object { $_ }) (BUG-108): pwsh 7 turns
     # an empty JSON list into $null (.Count throws under strict mode), and 5.1 hands
@@ -673,6 +674,18 @@ if ($DryRun) {
     } else {
         $sp = az ad sp create --id $app.appId | ConvertFrom-Json
         Write-Ok "Created service principal objectId = $($sp.id)"
+    }
+
+    # Application ID URI api://<appId> (BL-104). The container's managed identity asks Entra for a token for
+    # "api://<appId>/.default"; AWS trusts that token as an OIDC web identity (aws.credentials: entra_web_identity).
+    # Entra issues it only when the app has this URI. Harmless when AWS is not used.
+    $audience = "api://$($app.appId)"
+    $uris = @(az ad app show --id $app.appId --query identifierUris | ConvertFrom-Json | ForEach-Object { $_ })
+    if ($uris -contains $audience) {
+        Write-Skip "Application ID URI = $audience"
+    } else {
+        az ad app update --id $app.appId --identifier-uris (@($uris) + $audience) | Out-Null
+        Write-Ok "Application ID URI set = $audience (the AWS web-identity audience)"
     }
 
     Write-Info "Adding Microsoft Graph permissions..."
@@ -1365,6 +1378,7 @@ Write-Host "  Config written: $resolvedConfigPath"
 Write-Host "  App name      : $AppName"
 Write-Host "  appId         : $($app.appId)"
 Write-Host "  objectId      : $($sp.id)"
+Write-Host "  AWS audience  : api://$($app.appId)  (Application ID URI; AWS OIDC trust, entra_web_identity)"
 Write-Host "  Secret expiry : $SecretExpiry"
 Write-Host "  Case backend  : $CaseBackend"
 Write-Host "  Tenant SKU    : $TenantSku (SIEM query routing)"
