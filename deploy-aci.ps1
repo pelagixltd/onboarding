@@ -12,13 +12,33 @@
 #
 # This script dot-sources the config file for every customer-specific value, so the
 # only manual edits normally needed live in the config file, never in this script.
+#
+# Enterprise secrets (BL-109, D-0112): with $ManagedIdentityName the container group gets ONE user-assigned
+# identity that reads Key Vault and is the principal of the AWS trust. It survives a redeploy (this script
+# deletes and recreates the container group every time; a system-assigned principal would change each time).
+# With $KeyVaultName as well, no secret is an env var of the container: the agent reads ${kv:<name>} of its
+# config from the vault. This script never reads or writes a secret value.
+#
+# Image pull (BL-122): the identity also pulls the image (no registry password) ONLY when the registry is in
+# the identity's tenant. A registry in another tenant cannot be pulled by identity (InaccessibleImage), so the
+# script pulls with $AcrPullUser / $AcrPullPassword and still attaches the identity for Key Vault and AWS.
+# The script prints which mode it chose and why.
+#
+# Order (BL-122): the manifest is rendered and checked BEFORE the old container group is deleted. If the
+# create still fails, the rendered manifest stays on disk and the script prints the command that creates the
+# group from it.
 
 param(
     # Config file produced by Prepare-Tenant.ps1 (dot-sourced for all customer values).
     [string]$ConfigFile = (Join-Path $PSScriptRoot "easysoc-deploy.config.ps1"),
 
     # Never prompt (including for a missing AcrPullPassword) -- fail instead. For CI/pipelines.
-    [switch]$NonInteractive
+    [switch]$NonInteractive,
+
+    # Resolve the pull mode, render the manifest and print its imageRegistryCredentials block (password
+    # redacted). Makes no az call, no network call, and creates, deletes and uploads nothing. The identity and
+    # storage values in the output are placeholders. The registry tenant is $AcrTenantId only (no lookup).
+    [switch]$RenderOnly
 )
 
 # ============================================================
@@ -134,6 +154,120 @@ $CustomerConfigPath    = ""
 $CustomerSecretFiles   = @()
 $AssignManagedIdentity = $false
 $CloudflareApiToken    = ""
+# BL-109, D-0112. Both blank = the deployment as before.
+#   $ManagedIdentityName  name of ONE user-assigned identity in $ResourceGroup (created here when absent, never
+#                         deleted or recreated). ACR pull, Key Vault and the AWS trust all use it.
+#                         $AssignManagedIdentity is ignored when it is set.
+#   $KeyVaultName         the vault (RBAC mode) that holds every secret; needs $ManagedIdentityName and
+#                         $CustomerConfigPath. The identity gets "Key Vault Secrets User" on it.
+#   $AcrResourceId        the registry's resource id (scope of the AcrPull role; its subscription tells the registry's
+#                         tenant); blank = looked up by $AcrLoginServer with `az acr list` in the current subscription.
+#   $AcrTenantId          BL-122: tenant id of the registry, when it cannot be read from $AcrResourceId (for example the
+#                         registry's subscription is not visible to this login). Blank and not found = unknown.
+#                         The image is pulled by identity only when this tenant is the identity's (the signed-in
+#                         subscription's); a different or unknown tenant = pull with $AcrPullUser/$AcrPullPassword.
+#   $RoleWaitSeconds      wait after a role assignment was created (role propagation) before the container is created.
+#   $SkipSecretNameCheck  $true = the pre-flight does not check that each secret name of the config exists.
+$ManagedIdentityName   = ""
+$KeyVaultName          = ""
+$AcrResourceId         = ""
+$AcrTenantId           = ""
+$RoleWaitSeconds       = 30
+$SkipSecretNameCheck   = $false
+# BL-122: the manifest apiVersion. 2019-12-01 rejects an identity in imageRegistryCredentials
+# (InvalidImageRegistryCredentialType); 2021-10-01 accepts it and every other field this script writes.
+$ManifestApiVersion    = "2021-10-01"
+
+# ----- helpers (BL-122) -----
+
+# Runs az, returns its trimmed output, or "" when it exits non-zero. For read-only lookups that may fail.
+function Get-AzValue([string[]]$AzArgs) {
+    $out = $null
+    try { $out = & az @AzArgs 2>$null } catch {}
+    if ($LASTEXITCODE -ne 0) { return "" }
+    return ([string]($out | Out-String)).Trim()
+}
+
+# Identity pull only when the registry's tenant is known and is the identity's tenant. Anything else is a password pull.
+function Resolve-AcrAuthMode([bool]$HasIdentity, [string]$RegistryTenant, [string]$IdentityTenant) {
+    if (-not $HasIdentity) { return @{ Mode = "password"; Reason = "no ManagedIdentityName" } }
+    if (-not $RegistryTenant) { return @{ Mode = "password"; Reason = "the registry's tenant is unknown: set `$AcrTenantId or `$AcrResourceId (a subscription this login can see)" } }
+    if (-not $IdentityTenant) { return @{ Mode = "password"; Reason = "the identity's tenant is unknown" } }
+    if ($RegistryTenant -ieq $IdentityTenant) { return @{ Mode = "identity"; Reason = "the registry and the identity are in the same tenant" } }
+    return @{ Mode = "password"; Reason = "the registry is in another tenant than the identity, and identity pull fails with InaccessibleImage across tenants" }
+}
+
+function Get-HttpStatus($ErrRecord) {
+    try { return [int]$ErrRecord.Exception.Response.StatusCode } catch { return 0 }
+}
+
+# Returns "" when the tag exists or could not be checked (a warning says so); a message only on positive evidence that
+# the deploy would fail: the registry rejects the pull credentials, or the tag is not there.
+function Test-AcrImage([string]$Mode, [string]$Server, [string]$RegistryName, [string]$Repo, [string]$Tag, [string]$User, [string]$Password) {
+    if ($Mode -eq "identity") {
+        $tags = $null
+        try { $tags = az acr repository show-tags --name $RegistryName --repository $Repo --output tsv 2>$null } catch {}
+        if ($LASTEXITCODE -ne 0) { Write-Warning "image check skipped: az acr repository show-tags failed for $RegistryName/$Repo (your account may not read the registry; the identity may still pull)."; return "" }
+        if (@($tags) -notcontains $Tag) { return "tag '$Tag' of $Repo is not in registry $RegistryName." }
+        return ""
+    }
+    # Pull-token password: the registry's own token endpoint, then the manifest. Pull scope is all the token has
+    # (it cannot list tags), so ask for the one manifest.
+    $basic = "Basic " + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("${User}:$Password"))
+    $token = ""
+    try {
+        $resp = Invoke-RestMethod -Method Get -Uri "https://$Server/oauth2/token?service=$Server&scope=repository:${Repo}:pull" -Headers @{ Authorization = $basic } -TimeoutSec 30
+        $token = [string]$resp.access_token
+    } catch {
+        $code = Get-HttpStatus $_
+        if ($code -eq 401 -or $code -eq 403) { return "registry $Server rejected the pull credentials (user '$User', HTTP $code)." }
+        Write-Warning "image check skipped: no token from $Server ($($_.Exception.Message))."
+        return ""
+    }
+    if (-not $token) { Write-Warning "image check skipped: $Server returned no access token."; return "" }
+    $accept = "application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json"
+    try {
+        [void](Invoke-WebRequest -Method Head -UseBasicParsing -Uri "https://$Server/v2/$Repo/manifests/$Tag" -Headers @{ Authorization = "Bearer $token"; Accept = $accept } -TimeoutSec 30)
+    } catch {
+        $code = Get-HttpStatus $_
+        if ($code -eq 404) { return "tag '$Tag' of $Repo is not in registry $Server." }
+        Write-Warning "image check skipped: manifest request to $Server failed ($($_.Exception.Message))."
+    }
+    return ""
+}
+
+# Checks the rendered manifest text before anything is deleted. Returns the list of problems (empty = ok).
+# No YAML parser ships with Windows PowerShell; ConvertFrom-Yaml is used when a module provides it, the line checks always run.
+function Test-ManifestText([string]$Yaml, [string]$Mode, [string]$ApiVersion) {
+    $problems = New-Object System.Collections.Generic.List[string]
+    if ($Yaml -notmatch "(?m)^apiVersion: $([regex]::Escape($ApiVersion))\s*$") { $problems.Add("apiVersion is not $ApiVersion.") }
+    if ($Yaml.Contains("`t")) { $problems.Add("the manifest has a tab character (YAML does not allow it).") }
+    $lineNo = 0
+    foreach ($l in ($Yaml -split "`r?`n")) {
+        $lineNo++
+        if ($l.TrimStart().StartsWith('#')) { continue }
+        if (([regex]::Matches($l, '"')).Count % 2 -ne 0) { $problems.Add("line $lineNo has an odd number of double quotes (a value contains a quote?): the YAML would not parse.") }
+    }
+    $m = [regex]::Match($Yaml, '(?ms)^  imageRegistryCredentials:\r?\n(.*?)^  (?:diagnostics|containers):')
+    if (-not $m.Success) { $problems.Add("no imageRegistryCredentials block."); }
+    else {
+        $blk = $m.Groups[1].Value
+        if ($blk -notmatch '(?m)^  - server: \S+') { $problems.Add("imageRegistryCredentials has no server.") }
+        if ($Mode -eq "identity") {
+            if ($blk -notmatch "(?m)^    identity: '[^']+'") { $problems.Add("identity pull, but imageRegistryCredentials has no identity.") }
+            if ($blk -match '(?m)^\s+(username|password):') { $problems.Add("identity pull, but imageRegistryCredentials also has a user or password.") }
+        } else {
+            if ($blk -notmatch '(?m)^    username: \S+') { $problems.Add("password pull, but imageRegistryCredentials has no username.") }
+            if ($blk -notmatch '(?m)^    password: "[^"]+"') { $problems.Add("password pull, but imageRegistryCredentials has no password.") }
+            if ($blk -match '(?m)^\s+identity:') { $problems.Add("password pull, but imageRegistryCredentials has an identity.") }
+        }
+    }
+    if ($Yaml -notmatch '(?m)^      image: \S+/\S+:\S+\s*$') { $problems.Add("the container image line is not <registry>/<repo>:<tag>.") }
+    if (Get-Command ConvertFrom-Yaml -ErrorAction SilentlyContinue) {
+        try { [void](ConvertFrom-Yaml $Yaml) } catch { $problems.Add("YAML parse error: $($_.Exception.Message)") }
+    }
+    return $problems
+}
 
 # ----- load customer config -----
 if (-not (Test-Path $ConfigFile)) {
@@ -145,33 +279,40 @@ Write-Host "==> Loading config: $ConfigFile"
 # POC fallback: if no Foundry key in config, use the provider key.
 if (-not $AnthropicApiKey) { $AnthropicApiKey = $ProviderAnthropicApiKey }
 
-# ACR pull-token password: PROVIDER section default (blank as shipped) or the config
-# file's $AcrPullPassword (set above by `. $ConfigFile`) may already have supplied it.
-# If not, and this isn't a non-interactive/CI run, prompt for it now rather than
-# require editing this script -- see the header comment for why that's the wrong place
-# for a real secret to live.
-if (-not $AcrPullPassword -and -not $NonInteractive) {
-    $secure = Read-Host -Prompt "ACR pull-token password" -AsSecureString
-    $AcrPullPassword = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto(
-        [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+# BL-109, D-0112: which identity the container group has, and whether the secrets are in Key Vault.
+$UseIdentity = [bool]$ManagedIdentityName
+$UseVault    = [bool]$KeyVaultName
+if ($UseVault -and -not $UseIdentity) { throw "KeyVaultName needs ManagedIdentityName: Key Vault is read with the user-assigned identity." }
+if ($UseVault -and -not $CustomerConfigPath) { throw "KeyVaultName needs CustomerConfigPath: the customer config names the secrets as `${kv:name}." }
+if ($UseIdentity -and $AssignManagedIdentity) {
+    Write-Host "    AssignManagedIdentity is ignored: ManagedIdentityName is set, the container group gets that user-assigned identity."
+    $AssignManagedIdentity = $false
+} elseif ($AssignManagedIdentity) {
+    Write-Warning "system-assigned identity: the principal id changes on every deploy; AWS trust and role assignments must be redone"
+}
+if ($UseVault -and @($CustomerSecretFiles | Where-Object { $_ }).Count -gt 0) {
+    Write-Warning "CustomerSecretFiles is ignored with KeyVaultName: the Slack and Jira secrets are Key Vault secrets (slack-secret, jira-secret)."
+    $CustomerSecretFiles = @()
 }
 
 # ----- validate required -----
-if (-not $AcrPullPassword)  { throw "AcrPullPassword is required -- set it in easysoc-deploy.config.ps1, or omit -NonInteractive to be prompted." }
 if (-not $SocCustomerId)    { throw "SocCustomerId is required (config file)." }
 if (-not $MsTenantId)       { throw "MsTenantId is required (config file)." }
 if (-not $MsClientId)       { throw "MsClientId is required (config file)." }
-if (-not $MsClientSecret)   { throw "MsClientSecret is required (config file)." }
+if (-not $MsClientSecret -and -not $UseVault) { throw "MsClientSecret is required (config file)." }
 $_effectiveBackend = if ($LlmBackend -and -not $LlmBackend.StartsWith('$')) { $LlmBackend } else { "anthropic" }
-if ($_effectiveBackend -eq "anthropic" -and -not $AnthropicApiKey) {
+# With a vault the keys are Key Vault secrets (pre-flight checks the names the config uses), not values here.
+if ($_effectiveBackend -eq "anthropic" -and -not $AnthropicApiKey -and -not $UseVault) {
     throw "AnthropicApiKey is required when llm_backend=anthropic - set it in the config file (Foundry) or the PROVIDER section."
 }
-if ($_effectiveBackend -eq "azure_openai" -and (-not $AzureOpenAiApiKey -or -not $AzureOpenAiEndpoint)) {
+if ($_effectiveBackend -eq "azure_openai" -and (-not $AzureOpenAiEndpoint -or (-not $AzureOpenAiApiKey -and -not $UseVault))) {
     throw "AzureOpenAiApiKey and AzureOpenAiEndpoint are required when llm_backend=azure_openai."
 }
 if (-not $StorageAccount)   { throw "StorageAccount is required (config file)." }
 if (-not $ResourceGroup)    { throw "ResourceGroup is required (config file)." }
 if (-not $StorageResourceGroup) { $StorageResourceGroup = $ResourceGroup }
+if (-not $Location)         { throw "Location is required (config file)." }
+if (-not $FileShare)        { throw "FileShare is required (config file)." }
 
 # Enterprise files (BL-104): checked here, before any az call. Each file goes to customer/ on the
 # share under its own file name; the agent reads them by the absolute /app/config/audit/customer/ path.
@@ -194,29 +335,174 @@ foreach ($f in @($CustomerSecretFiles | Where-Object { $_ })) {
 
 # License enforcement: warn (don't block) if the per-tenant token is missing - the
 # container fail-opens when url/token are blank, so this would silently disable licensing.
-if (-not $BootstrapToken -or -not $BootstrapUrl) {
+if ((-not $BootstrapToken -and -not $UseVault) -or -not $BootstrapUrl) {
     Write-Warning "BootstrapToken/BootstrapUrl not set (PROVIDER section) - LICENSE ENFORCEMENT WILL BE DISABLED for this deployment."
 }
 
 Write-Host "    Customer : $SocCustomerId"
 Write-Host "    Backend  : $SocCaseBackend"
 Write-Host "    RG       : $ResourceGroup ($Location)"
-Write-Host "    License  : $(if ($BootstrapToken -and $BootstrapUrl) { "enforced ($BootstrapUrl)" } else { 'DISABLED' })"
+Write-Host "    License  : $(if (($BootstrapToken -or $UseVault) -and $BootstrapUrl) { "enforced ($BootstrapUrl)" } else { 'DISABLED' })"
+
+# ----- registry pull mode (BL-122) --------------------------------------------------------------------
+# Identity pull needs the registry in the identity's tenant. The registry's tenant comes from $AcrTenantId, else
+# from the subscription of $AcrResourceId, else from `az acr list` in the signed-in subscription (then it is the
+# signed-in tenant). Unknown or different = password pull. Only reads here; nothing is created or changed.
+$IdentityTenantId = ""
+$RegistryTenantId = ""
+if ($UseIdentity) {
+    if ($RenderOnly) { $IdentityTenantId = $MsTenantId }
+    else { $IdentityTenantId = Get-AzValue @("account", "show", "--query", "tenantId", "--output", "tsv") }
+    $RegistryTenantId = $AcrTenantId
+    if (-not $RegistryTenantId -and $AcrResourceId -match '^/subscriptions/([^/]+)/' -and -not $RenderOnly) {
+        $RegistryTenantId = Get-AzValue @("account", "show", "--subscription", $Matches[1], "--query", "tenantId", "--output", "tsv")
+    }
+    if (-not $RegistryTenantId -and -not $AcrResourceId -and -not $RenderOnly) {
+        $found = Get-AzValue @("acr", "list", "--query", "[?loginServer=='$AcrLoginServer'].id | [0]", "--output", "tsv")
+        if ($found) { $AcrResourceId = $found; $RegistryTenantId = $IdentityTenantId }
+    }
+}
+$authMode = Resolve-AcrAuthMode $UseIdentity $RegistryTenantId $IdentityTenantId
+$AcrAuthMode = $authMode.Mode
+Write-Host "==> Registry pull: $AcrAuthMode ($($authMode.Reason))"
+if ($AcrAuthMode -eq "identity" -and -not $AcrResourceId -and -not $RenderOnly) {
+    $AcrResourceId = Get-AzValue @("acr", "list", "--query", "[?loginServer=='$AcrLoginServer'].id | [0]", "--output", "tsv")
+    if (-not $AcrResourceId) { throw "Registry $AcrLoginServer not found in this subscription: set `$AcrResourceId (the registry's resource id) in the config file." }
+}
+if ($AcrAuthMode -eq "password") {
+    # ACR pull-token password: PROVIDER section default (blank as shipped) or the config file's $AcrPullPassword
+    # may already have supplied it. If not, prompt for it (not with -NonInteractive or -RenderOnly) rather than
+    # require editing this script -- see the header comment for why that's the wrong place for a real secret.
+    if (-not $AcrPullPassword -and -not $NonInteractive -and -not $RenderOnly) {
+        $secure = Read-Host -Prompt "ACR pull-token password" -AsSecureString
+        $AcrPullPassword = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto(
+            [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+    }
+    if (-not $AcrPullUser) { throw "AcrPullUser is required for a password pull (PROVIDER section or config file)." }
+    if (-not $AcrPullPassword) {
+        $why = if ($UseIdentity) { " The registry cannot be pulled by identity ($($authMode.Reason)), so the registry password is the only way to pull." } else { "" }
+        throw "AcrPullPassword is required -- set it in easysoc-deploy.config.ps1, or omit -NonInteractive to be prompted.$why"
+    }
+}
 
 # Ensure ACI provider is registered (no-op if already registered)
-Write-Host "==> Registering Microsoft.ContainerInstance provider ..."
-az provider register --namespace Microsoft.ContainerInstance --wait
+if (-not $RenderOnly) {
+    Write-Host "==> Registering Microsoft.ContainerInstance provider ..."
+    az provider register --namespace Microsoft.ContainerInstance --wait
+}
+
+# ----- user-assigned identity, role assignments and pre-flight (BL-109, D-0112) -----------------------
+# Nothing here reads or writes a secret value: `az keyvault secret show --query id` returns the id only.
+$IdentityResourceId = ""
+$IdentityClientId   = ""
+$IdentityPrincipalId = ""
+if ($UseIdentity -and $RenderOnly) {
+    $IdentityResourceId  = "/subscriptions/<subscription-id>/resourceGroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$ManagedIdentityName"
+    $IdentityClientId    = "<identity-client-id>"
+    $IdentityPrincipalId = "<identity-principal-id>"
+}
+if ($UseIdentity -and -not $RenderOnly) {
+    Write-Host "==> User-assigned identity '$ManagedIdentityName' (rg=$ResourceGroup) ..."
+    $idJson = $null
+    try { $idJson = az identity show --resource-group $ResourceGroup --name $ManagedIdentityName --output json 2>$null } catch {}
+    if ($LASTEXITCODE -ne 0 -or -not $idJson) {
+        Write-Host "    not found -- creating it ($Location)"
+        $idJson = az identity create --resource-group $ResourceGroup --name $ManagedIdentityName --location $Location --output json
+        if ($LASTEXITCODE -ne 0 -or -not $idJson) { throw "az identity create failed for '$ManagedIdentityName' (exit code $LASTEXITCODE)." }
+    } else {
+        Write-Host "    exists -- kept as it is"
+    }
+    $idObj = ($idJson | Out-String) | ConvertFrom-Json
+    $IdentityResourceId  = [string]$idObj.id
+    $IdentityClientId    = [string]$idObj.clientId
+    $IdentityPrincipalId = [string]$idObj.principalId
+    if (-not $IdentityResourceId -or -not $IdentityClientId -or -not $IdentityPrincipalId) { throw "az identity did not return id, clientId and principalId for '$ManagedIdentityName'." }
+
+    # Returns $true when it created the assignment. Looks first, so a second run creates nothing.
+    function Set-RoleIfMissing([string]$Role, [string]$Scope, [string]$What) {
+        $have = az role assignment list --assignee $IdentityPrincipalId --role $Role --scope $Scope --query "[0].id" --output tsv
+        if ($LASTEXITCODE -ne 0) { throw "az role assignment list failed for $Role on $What (exit code $LASTEXITCODE)." }
+        if ($have) { Write-Host "    $Role on ${What}: present"; return $false }
+        az role assignment create --assignee-object-id $IdentityPrincipalId --assignee-principal-type ServicePrincipal --role $Role --scope $Scope --output none
+        if ($LASTEXITCODE -ne 0) { throw "az role assignment create failed for $Role on $What (exit code $LASTEXITCODE). The signed-in account needs Owner or User Access Administrator on it." }
+        Write-Host "    $Role on ${What}: assigned"
+        return $true
+    }
+
+    # AcrPull only for an identity pull (BL-122): a registry in another tenant is pulled with the password, and the
+    # role cannot be assigned there from this login anyway.
+    $created = $false
+    $acrScope = $AcrResourceId
+    if ($AcrAuthMode -eq "identity") {
+        if (Set-RoleIfMissing "AcrPull" $acrScope "registry $AcrLoginServer") { $created = $true }
+    } else {
+        Write-Host "    AcrPull: not assigned (the image is pulled with the registry password)"
+    }
+
+    $vaultScope = ""
+    if ($UseVault) {
+        $vaultJson = az keyvault show --name $KeyVaultName --query "{id:id, rbac:properties.enableRbacAuthorization}" --output json
+        if ($LASTEXITCODE -ne 0 -or -not $vaultJson) { throw "Key Vault '$KeyVaultName' not found (create it with Prepare-Tenant.ps1 -KeyVaultName, or az keyvault create --enable-rbac-authorization true --enable-purge-protection true)." }
+        $vault = ($vaultJson | Out-String) | ConvertFrom-Json
+        if (-not $vault.rbac) { throw "Key Vault '$KeyVaultName' is not in RBAC mode (enableRbacAuthorization is false); access policies are not used by this deployment." }
+        $vaultScope = [string]$vault.id
+        if (Set-RoleIfMissing "Key Vault Secrets User" $vaultScope "vault $KeyVaultName") { $created = $true }
+    }
+    if ($created -and $RoleWaitSeconds -gt 0) {
+        Write-Host "    waiting $RoleWaitSeconds s for the new role assignment(s) to propagate ..."
+        Start-Sleep -Seconds $RoleWaitSeconds
+    }
+
+    # Pre-flight, read-only: the identity has the roles, and every secret name the customer config uses exists.
+    Write-Host "==> Pre-flight ..."
+    $roleChecks = @()
+    if ($AcrAuthMode -eq "identity") { $roleChecks += @{ Role = "AcrPull"; Scope = $acrScope } }
+    if ($UseVault) { $roleChecks += @{ Role = "Key Vault Secrets User"; Scope = $vaultScope } }
+    foreach ($rc in $roleChecks) {
+        $have = az role assignment list --assignee $IdentityPrincipalId --role $rc.Role --scope $rc.Scope --query "[0].id" --output tsv
+        if ($LASTEXITCODE -ne 0 -or -not $have) { throw "Pre-flight: the identity '$ManagedIdentityName' does not have $($rc.Role) on $($rc.Scope)." }
+        Write-Host "    role $($rc.Role): ok"
+    }
+    if ($UseVault) {
+        if (-not (Test-Path -LiteralPath $CustomerConfigPath -PathType Leaf)) { throw "CustomerConfigPath not found: $CustomerConfigPath" }
+        $configText = @(Get-Content -LiteralPath $CustomerConfigPath | Where-Object { $_.TrimStart() -notmatch '^#' }) -join "`n"
+        if ($configText -notmatch [regex]::Escape("$KeyVaultName.vault.azure.net")) {
+            throw "key_vault.uri of $CustomerConfigPath does not name the vault '$KeyVaultName' (https://$KeyVaultName.vault.azure.net/)."
+        }
+        $secretNames = @([regex]::Matches($configText, '\$\{kv:([A-Za-z0-9-]+)\}') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        if ($secretNames.Count -eq 0) { throw "$CustomerConfigPath has no `${kv:name} placeholder; with KeyVaultName set the secrets are read from Key Vault." }
+        if ($SkipSecretNameCheck) {
+            Write-Host "    secret names: check skipped (SkipSecretNameCheck); the config names $($secretNames.Count): $($secretNames -join ', ')"
+        } else {
+            foreach ($n in $secretNames) {
+                $sid = az keyvault secret show --vault-name $KeyVaultName --name $n --query id --output tsv
+                if ($LASTEXITCODE -ne 0 -or -not $sid) {
+                    throw "Pre-flight: secret '$n' (named by the config) is not in vault '$KeyVaultName', or your account cannot read secret names there (az keyvault secret set --vault-name $KeyVaultName --name $n ...)."
+                }
+            }
+            Write-Host "    secret names: all $($secretNames.Count) exist ($($secretNames -join ', '))"
+        }
+    }
+    Write-Host "    Identity principal id (the Entra token's sub claim, for the AWS trust): $IdentityPrincipalId"
+    Write-Host "    Identity client id : $IdentityClientId"
+    Write-Host "    Tenant id          : $MsTenantId"
+}
 
 # Resolve storage key
-Write-Host "==> Fetching storage key for $StorageAccount (rg=$StorageResourceGroup) ..."
-$StorageKey = az storage account keys list `
-    --resource-group $StorageResourceGroup `
-    --account-name $StorageAccount `
-    --query "[0].value" -o tsv
+if ($RenderOnly) {
+    $StorageKey = "<storage-key>"
+} else {
+    Write-Host "==> Fetching storage key for $StorageAccount (rg=$StorageResourceGroup) ..."
+    $StorageKey = az storage account keys list `
+        --resource-group $StorageResourceGroup `
+        --account-name $StorageAccount `
+        --query "[0].value" -o tsv
+    if ($LASTEXITCODE -ne 0 -or -not $StorageKey) { throw "az storage account keys list returned no key for $StorageAccount (rg=$StorageResourceGroup, exit code $LASTEXITCODE). Nothing was changed." }
+}
 
 # Upload the enterprise config and secret files to the share (BL-104). The key goes in the
 # environment of this process only (az reads AZURE_STORAGE_KEY), never on a command line.
-if ($CustomerUploads.Count -gt 0) {
+if ($CustomerUploads.Count -gt 0 -and -not $RenderOnly) {
     Write-Host "==> Uploading $($CustomerUploads.Count) customer file(s) to share '$FileShare' (customer/) ..."
     $env:AZURE_STORAGE_ACCOUNT = $StorageAccount
     $env:AZURE_STORAGE_KEY     = $StorageKey
@@ -235,15 +521,8 @@ if ($CustomerUploads.Count -gt 0) {
     }
 }
 
-# Delete existing instance (ACI does not support in-place image updates)
-$existing = $null
-try { $existing = az container show --resource-group $ResourceGroup --name $ContainerName --query "name" -o tsv 2>$null } catch {}
-if ($LASTEXITCODE -eq 0 -and $existing) {
-    Write-Host "==> Deleting existing container instance: $ContainerName"
-    az container delete --resource-group $ResourceGroup --name $ContainerName --yes
-}
-
-# Deploy
+# Deploy. The old container group is deleted only after the manifest is rendered and checked (BL-122): ACI does not
+# update the image in place, and a failed create after the delete leaves the agent down.
 $Image = "$AcrLoginServer/soc-agent:$ImageTag"
 Write-Host "==> Deploying $Image to ACI ($ResourceGroup / $ContainerName) ..."
 
@@ -298,11 +577,35 @@ $identity = ""
 if ($AssignManagedIdentity) { $identity = "`nidentity:`n  type: SystemAssigned" }
 $cloudflareEnv = ""
 if ($CloudflareApiToken) { $cloudflareEnv = "`n      - { name: CLOUDFLARE_API_TOKEN, secureValue: `"$CloudflareApiToken`" }" }
+# BL-109, D-0112. With $ManagedIdentityName the group has that user-assigned identity, the registry credential is the
+# identity (no user, no password) when $AcrAuthMode is identity (BL-122; else user and password), and AZURE_CLIENT_ID
+# (not a secret) tells azidentity which identity to use. With
+# $KeyVaultName no env var holds a secret: the agent reads ${kv:name} of its config from the vault. All three pieces
+# are empty strings for a deployment that sets neither value, so its manifest is the same as before, byte for byte.
+$registryAuth = "    username: $AcrPullUser`n    password: `"$AcrPullPassword`""
+$azureClientEnv = ""
+if ($UseIdentity) {
+    $identity = "`nidentity:`n  type: UserAssigned`n  userAssignedIdentities:`n    '$IdentityResourceId': {}"
+    if ($AcrAuthMode -eq "identity") { $registryAuth = "    identity: '$IdentityResourceId'" }
+    $azureClientEnv = "`n      - { name: AZURE_CLIENT_ID, value: `"$IdentityClientId`" }"
+}
+$secureEnv = "`n      - { name: ANTHROPIC_API_KEY, secureValue: `"$AnthropicApiKey`" }" +
+    "`n      - { name: AZURE_OPENAI_API_KEY, secureValue: `"$AzureOpenAiApiKey`" }" +
+    "`n      - { name: BOOTSTRAP_TOKEN, secureValue: `"$BootstrapToken`" }" +
+    "`n      - { name: MS_CLIENT_SECRET, secureValue: `"$MsClientSecret`" }" +
+    "`n      - { name: MS_SENTINEL_WORKSPACE, secureValue: `"$MsSentinelWorkspace`" }" +
+    "`n      - { name: TEAMS_WEBHOOK_URL, secureValue: `"$TeamsWebhookUrl`" }" +
+    "`n      - { name: VIRUSTOTAL_API_KEY, secureValue: `"$VirusTotalApiKey`" }" +
+    "`n      - { name: ABUSEIPDB_API_KEY, secureValue: `"$AbuseIpDbApiKey`" }" +
+    "`n      - { name: IPINFO_TOKEN, secureValue: `"$IpInfoToken`" }" + $cloudflareEnv
+if ($UseVault) { $secureEnv = "" }
 $work = Join-Path ([IO.Path]::GetTempPath()) ("soc-agent-deploy-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $work -Force | Out-Null
+$createStarted = $false
+$deployed = $false
 try {
     $yaml = @"
-apiVersion: 2019-12-01
+apiVersion: $ManifestApiVersion
 location: $Location
 name: $ContainerName
 type: Microsoft.ContainerInstance/containerGroups$identity
@@ -311,8 +614,7 @@ properties:
   restartPolicy: Always
   imageRegistryCredentials:
   - server: $AcrLoginServer
-    username: $AcrPullUser
-    password: "$AcrPullPassword"
+$registryAuth
 $diagnostics
   containers:
   - name: $ContainerName
@@ -355,16 +657,7 @@ $diagnostics
       - { name: AZURE_OPENAI_DEPLOYMENT, value: "$AzureOpenAiDeployment" }
       - { name: AZURE_OPENAI_API, value: "$AzureOpenAiApi" }
       - { name: BOOTSTRAP_URL, value: "$BootstrapUrl" }
-      - { name: BOOTSTRAP_TLS_VERIFY, value: "$BootstrapTlsVerify" }
-      - { name: ANTHROPIC_API_KEY, secureValue: "$AnthropicApiKey" }
-      - { name: AZURE_OPENAI_API_KEY, secureValue: "$AzureOpenAiApiKey" }
-      - { name: BOOTSTRAP_TOKEN, secureValue: "$BootstrapToken" }
-      - { name: MS_CLIENT_SECRET, secureValue: "$MsClientSecret" }
-      - { name: MS_SENTINEL_WORKSPACE, secureValue: "$MsSentinelWorkspace" }
-      - { name: TEAMS_WEBHOOK_URL, secureValue: "$TeamsWebhookUrl" }
-      - { name: VIRUSTOTAL_API_KEY, secureValue: "$VirusTotalApiKey" }
-      - { name: ABUSEIPDB_API_KEY, secureValue: "$AbuseIpDbApiKey" }
-      - { name: IPINFO_TOKEN, secureValue: "$IpInfoToken" }$cloudflareEnv
+      - { name: BOOTSTRAP_TLS_VERIFY, value: "$BootstrapTlsVerify" }$azureClientEnv$secureEnv
       volumeMounts:
       - { name: audit, mountPath: /app/config/audit }
   volumes:
@@ -377,12 +670,58 @@ $diagnostics
     $yamlPath = Join-Path $work "soc-agent-aci.yaml"
     Set-Content -Path $yamlPath -Value $yaml -Encoding ascii
 
-    az container create --resource-group $ResourceGroup --file $yamlPath --output none
-    if ($LASTEXITCODE -ne 0) { throw "az container create failed (exit code $LASTEXITCODE). See error above." }
+    # Everything that can be checked without touching the existing container group (BL-122).
+    $problems = @(Test-ManifestText $yaml $AcrAuthMode $ManifestApiVersion)
+    if ($problems.Count -gt 0) {
+        throw "The rendered manifest is not valid; the existing container group was NOT touched:`n  - $($problems -join "`n  - ")"
+    }
+    Write-Host "    Manifest checks: ok (apiVersion $ManifestApiVersion, registry credential: $AcrAuthMode)"
+    if ($RenderOnly) {
+        Write-Host "    Image check: skipped (RenderOnly)"
+    } else {
+        $regName = ""
+        if ($AcrAuthMode -eq "identity") { $regName = ($AcrResourceId.TrimEnd('/') -split '/')[-1] }
+        $imageProblem = Test-AcrImage $AcrAuthMode $AcrLoginServer $regName "soc-agent" $ImageTag $AcrPullUser $AcrPullPassword
+        if ($imageProblem) { throw "Image check failed: $imageProblem The existing container group was NOT touched." }
+        Write-Host "    Image check: ok ($Image)"
+    }
+
+    if ($RenderOnly) {
+        $regBlock = [regex]::Match($yaml, '(?ms)^  imageRegistryCredentials:\r?\n.*?(?=^  (?:diagnostics|containers):)').Value
+        if ($AcrPullPassword) { $regBlock = $regBlock.Replace($AcrPullPassword, "<redacted>") }
+        Write-Host ""
+        Write-Host "==> RenderOnly: nothing was created, deleted or uploaded. Rendered manifest (apiVersion $ManifestApiVersion):"
+        Write-Host $regBlock.TrimEnd()
+    } else {
+        # Delete existing instance (ACI does not support in-place image updates)
+        $existing = $null
+        try { $existing = az container show --resource-group $ResourceGroup --name $ContainerName --query "name" -o tsv 2>$null } catch {}
+        if ($LASTEXITCODE -eq 0 -and $existing) {
+            Write-Host "==> Deleting existing container instance: $ContainerName"
+            az container delete --resource-group $ResourceGroup --name $ContainerName --yes
+            if ($LASTEXITCODE -ne 0) { throw "az container delete failed (exit code $LASTEXITCODE); the container group was not replaced." }
+        }
+        # From here the agent may be down: keep the manifest if the create fails.
+        $createStarted = $true
+        az container create --resource-group $ResourceGroup --file $yamlPath --output none
+        if ($LASTEXITCODE -ne 0) {
+            $recovery = "az container create --resource-group $ResourceGroup --file `"$yamlPath`" --output none"
+            Write-Host ""
+            Write-Host "==> az container create FAILED (exit code $LASTEXITCODE). The old container group is gone; the rendered manifest is kept."
+            Write-Host "    Fix the cause (see the error above), then create the group from the saved manifest:"
+            Write-Host "    $recovery"
+            Write-Host "    The manifest holds the secrets ACI needs (registry password, storage key). Delete it afterwards: Remove-Item -Recurse -Force `"$work`""
+            throw "az container create failed (exit code $LASTEXITCODE). Recovery: $recovery"
+        }
+        $deployed = $true
+    }
 }
 finally {
-    Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+    # Removed after a success, after a RenderOnly run and after any failure before the delete. Kept after a failed create.
+    if ($deployed -or -not $createStarted) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 }
+
+if ($RenderOnly) { return }
 
 Write-Host ""
 Write-Host "==> Container created. Waiting 10 seconds for startup ..."
@@ -397,6 +736,11 @@ $state = az container show `
 Write-Host "==> Status: $($state.state) - $($state.detailStatus)"
 if ($state.exitCode) { Write-Host "    Exit code: $($state.exitCode)" }
 
+if ($UseIdentity) {
+    Write-Host ""
+    Write-Host "==> User-assigned identity principal id (the Entra token's sub claim; it stays the same on every redeploy): $IdentityPrincipalId"
+    Write-Host "    Client id: $IdentityClientId   Tenant id: $MsTenantId"
+}
 if ($AssignManagedIdentity) {
     # The AWS trust policy names this id as the token's `sub` claim (runbook: Enterprise Deploy to Container Instances).
     $principalId = az container show --resource-group $ResourceGroup --name $ContainerName --query "identity.principalId" -o tsv

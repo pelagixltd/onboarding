@@ -1,12 +1,12 @@
-# EasySOC — Tenant Data Sovereignty & Access v7
+# EasySOC — Tenant Data Sovereignty & Access v8
 
 > **Audience:** Partner technical engineer, and the customer's security/compliance reviewer
 > **Purpose:** Single reference for **what the agent can access, what data leaves the tenant, and the egress it requires** — the access-rights and data-residency picture, separated from the readiness checklist and the run procedure.
 > **Companion docs:**
 > - Resources/licenses/services to stand up first → **[Tenant Prerequisites](./Tenant%20Prerequisites.md)**
 > - Step-by-step run + deploy procedure → **[Partner Tenant Preparation Guide](./Partner%20Tenant%20Preparation%20Guide.md)**
-> **Last updated:** 2026-09-20
-> **Supersedes:** Tenant Data Sovereignty and Access v6 — documents what the agent **writes into the customer tenant**, which no partner document named before: the audit Data Collection Endpoint and Rule, and the `EasySOC_Audit_CL` custom table in the customer’s own Log Analytics workspace — one row per completed investigation, holding the incident and investigation ID, the rendered audit report, cost/token/duration counts and the harness’s decision scalars. It never leaves the tenant. Adds **Monitoring Metrics Publisher** to the RBAC table, scoped to the single Data Collection Rule rather than the workspace, so it grants no read of any customer table.
+> **Last updated:** 2026-12-06
+> **Supersedes:** Tenant Data Sovereignty and Access v7 — new §1.3 (enterprise deployment: Key Vault, user-assigned identity, AWS read-only), and the matching rows in §3 and §5. v7: Tenant Data Sovereignty and Access v6 — documents what the agent **writes into the customer tenant**, which no partner document named before: the audit Data Collection Endpoint and Rule, and the `EasySOC_Audit_CL` custom table in the customer’s own Log Analytics workspace — one row per completed investigation, holding the incident and investigation ID, the rendered audit report, cost/token/duration counts and the harness’s decision scalars. It never leaves the tenant. Adds **Monitoring Metrics Publisher** to the RBAC table, scoped to the single Data Collection Rule rather than the workspace, so it grants no read of any customer table.
 > **Prior:** v4 removed `Sites.ReadWrite.All` — see v5's own superseded history for detail. v3 made §1.1's permission list conditional on `-CaseBackend`/`-TeamsMode`, added the **Microsoft Sentinel Responder** role, and added the `-CaseBackend sentinel` access model. v2 added the Azure OpenAI inference backend (§3, §5) alongside Anthropic/Foundry.
 
 The only data that ever leaves the tenant goes to three destinations: the **inference endpoint** (LLM reasoning), the three **optional threat-intelligence APIs**, and the **EasySOC control endpoint** (licensing, prompt delivery, and operational telemetry / threat-intel). All are outbound-only HTTPS calls initiated by the container — no inbound ports are opened.
@@ -60,6 +60,17 @@ The app registration created by `Prepare-Tenant.ps1` requests the following, all
 | Microsoft Sentinel Reader | Log Analytics workspace resource | A Sentinel workspace is selected (any `-CaseBackend`) | Allows KQL queries against the Sentinel workspace (`api.loganalytics.io`) — without this role all Sentinel queries return HTTP 403 |
 | Microsoft Sentinel Responder | Log Analytics workspace resource | A Sentinel workspace is selected (any `-CaseBackend`, not just `sentinel`) | **New.** Write access to Sentinel incidents (labels/comments/classification) — required for `-CaseBackend sentinel`'s write path. Assigned unconditionally alongside Reader so a tenant prepared with `-CaseBackend xdr` can be switched to `sentinel` later without a second manual role grant |
 | **Monitoring Metrics Publisher** | **The audit Data Collection Rule `dcr-easysoc-<customer-id>`** | **Always (when a Sentinel workspace is selected)** | **New.** Lets the agent POST its own investigation audit rows to the Logs Ingestion API endpoint. Scoped to the one DCR, not the workspace — it grants no read of any customer table. Without it the write fails 403 and the agent falls back to the JSONL file on the Azure Files share |
+
+### 1.3 Enterprise deployment — Key Vault, user-assigned identity, AWS (only with `-KeyVaultName` / `-ManagedIdentityName`)
+
+| Access | Held by | Scope | Why |
+|---|---|---|---|
+| `Key Vault Secrets User` | the container's user-assigned managed identity | the one Key Vault | Reads the secrets named `${kv:<name>}` in the customer config once at start-up. It reads secret values of this vault only. The identity has no password: it gets an Entra token from the instance |
+| `AcrPull` | the same identity | the container registry | **Only** when the registry is in the identity's own tenant. A registry in another tenant is pulled with the registry password instead, and this role is not assigned |
+| AWS read roles | an AWS hub role trusted for the identity (OIDC provider for the customer's tenant, `aud` = the audience app, `sub` = the identity's principal id), then one read role per AWS account | read-only (`SecurityAudit` plus CloudWatch Logs query actions) | Investigation reads of CloudTrail, EKS audit, VPC flow and ELB logs. No static AWS keys exist |
+| Slack bot token, Jira API token | stored in the vault | the customer's own Slack workspace and Jira site | The agent posts questions and reports to the customer's teams |
+
+The Graph and Log Analytics access of §1.1 and §1.2 still uses the app registration's client secret, stored in the vault as `ms-client-secret`.
 
 ---
 
@@ -119,6 +130,9 @@ The inference endpoint is required; threat-intelligence APIs are optional and ca
 | **VirusTotal** | `www.virustotal.com/api/v3` | IP reputation scoring and file hash lookup | `VIRUSTOTAL_API_KEY` (optional) |
 | **AbuseIPDB** | `api.abuseipdb.com/api/v2` | IP abuse confidence score (90-day reporting window) | `ABUSEIPDB_API_KEY` (optional) |
 | **IPInfo** | `api.ipinfo.io/lite` | IP geolocation and ASN data | `IPINFO_TOKEN` (optional) |
+| **Azure Key Vault** (enterprise deployment) | `<vault-name>.vault.azure.net` | Secrets named `${kv:<name>}` in the customer config, read once at start-up | The container's user-assigned managed identity (no stored credential) |
+| **AWS** (enterprise deployment, read-only) | AWS STS and the service endpoints of the configured region | `AssumeRoleWithWebIdentity`, then read-only log and trail queries | Entra token of the managed identity; no static keys |
+| **Slack and Jira** (enterprise deployment) | `slack.com`, `<site>.atlassian.net` | Questions and reports to the customer's own teams | Bot token and API token from the vault |
 | **EasySOC container registry** | `easysoccr-gyfwc2acakhmg5h0.azurecr.io` | Pull the agent container image at deploy time | ACR pull token (pre-filled in the deploy script by EasySOC) |
 | **EasySOC control endpoint** | EasySOC server (HTTPS) | License validation, runtime prompt delivery, operational telemetry (heartbeat + per-investigation metrics), and per-true-positive threat-intelligence submissions | Per-tenant license token (provided by EasySOC) |
 
@@ -155,6 +169,9 @@ The container makes **outbound HTTPS only** — no inbound ports are opened. If 
 |---|---|---|
 | `<resource>.services.ai.azure.com` (Foundry), `api.anthropic.com`, **or** `<resource>.cognitiveservices.azure.com` (Azure OpenAI, if used) | **Yes** | LLM inference |
 | `easysoccr-gyfwc2acakhmg5h0.azurecr.io` | Yes | Container image pull |
+| `<vault-name>.vault.azure.net` | Enterprise deployment only | Secrets read at start-up |
+| `sts.<region>.amazonaws.com` and the AWS service endpoints of the configured region | Enterprise deployment with `aws:` only | Role exchange and read-only AWS queries |
+| `slack.com`, `<site>.atlassian.net` | Enterprise deployment only | Questions and reports to the customer's own teams |
 | EasySOC control endpoint (HTTPS) | Yes | License, prompts, telemetry, TI |
 | `graph.microsoft.com` | Yes for `-CaseBackend xdr`/`sharepoint`, or if `-TeamsMode full` (identity/context calls always use Graph regardless, so this is effectively always required in practice — see §1.1's "always requested" set) | Defender incidents/alerts, Advanced Hunting, Entra, Teams |
 | `management.azure.com` | Yes for `-CaseBackend sentinel` only | Sentinel incident write path (ARM REST: labels, comments, classification) |

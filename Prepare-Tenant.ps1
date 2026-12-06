@@ -81,7 +81,7 @@
     /security/incidents is permanently empty), or "sharepoint" (SharePoint List case
     tracking, still backed by the underlying Defender XDR incident).
     Controls which Graph Security API permissions get requested: "sentinel" excludes
-    SecurityAlert.*/SecurityIncident.*/ThreatHunting.Read.All entirely (nothing in the
+    SecurityAlert.*/SecurityIncident.*/ThreatHunting.Read.All/CustomDetection.Read.All entirely (nothing in the
     tenant to grant them against); "xdr"/"sharepoint" both need them. Also determines the
     $SocCaseBackend value written to the generated config -- Sentinel-specific fields
     (resource_group/workspace_name/service_principal_object_id) are always populated
@@ -178,6 +178,19 @@
     blank, these are omitted from the config file entirely so that default applies
     unchanged.
 
+.PARAMETER KeyVaultName
+    Optional (enterprise, BL-109, D-0112). Name of the Azure Key Vault that holds every secret of the
+    deployment (3-24 characters: letters, digits, dashes). Created in the agent's resource group
+    in RBAC mode with soft delete (90 days) and purge protection on, or kept when it exists. The value
+    is written to $KeyVaultName in the config file; the secret values are stored by hand with
+    `az keyvault secret set` (see the runbook "Enterprise Deploy to Container Instances"). Blank =
+    no vault is created and the deployment is the Business Premium / MSP one.
+
+.PARAMETER ManagedIdentityName
+    Optional (enterprise, BL-109). Name of the ONE user-assigned managed identity deploy-aci.ps1
+    creates in the resource group (ACR pull, Key Vault, AWS trust). Only written to the config
+    file as $ManagedIdentityName; deploy-aci.ps1 creates it.
+
 .PARAMETER AcrPullPassword
     Optional - the ACR pull-token password deploy-aci.ps1 needs to pull the soc-agent
     image. Constant across customers (EasySOC-issued), not a per-tenant secret, but
@@ -272,6 +285,12 @@ param(
     # tenant's own gitignored config file.
     [string]$AcrPullPassword     = "",
 
+    # Optional, enterprise (BL-109, D-0112) - see .PARAMETER KeyVaultName and .PARAMETER ManagedIdentityName.
+    [ValidatePattern("^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$")]
+    [string]$KeyVaultName        = "",
+    [ValidatePattern("^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$")]
+    [string]$ManagedIdentityName = "",
+
     [string]$ConfigOutPath = ".\easysoc-deploy.config.ps1",
 
     [switch]$NonInteractive,
@@ -328,7 +347,8 @@ if ($CaseBackend -ne "sentinel") {
         "SecurityAlert.ReadWrite.All",   # write alert status/comments
         "SecurityIncident.Read.All",     # read XDR incidents
         "SecurityIncident.ReadWrite.All",# write comments/tags/classification to XDR incidents
-        "ThreatHunting.Read.All"         # Advanced Hunting API (Device* tables)
+        "ThreatHunting.Read.All",        # Advanced Hunting API (Device* tables)
+        "CustomDetection.Read.All"       # Defender custom detection rules: when a rule was created and changed (BL-114, D-0115)
     ))
 }
 if ($TeamsMode -eq "full") {
@@ -371,6 +391,21 @@ function Confirm-MonitorExtension {
 }
 
 # Prompt for a free-text value (blank allowed) unless -NonInteractive.
+# Adds the Graph application permissions the app does not have yet (BL-114). Each spec is "<role id>=Role". The permissions
+# the app already holds are read first, so a second run adds nothing; `az ad app permission add` is called once, with
+# only the missing ones. Returns how many it added.
+function Add-MissingGraphPermission {
+    param([string]$AppId, [string[]]$PermSpecs)
+    $have = @(az ad app show --id $AppId --query "requiredResourceAccess[?resourceAppId=='$GraphAppId'].resourceAccess[].id" | ConvertFrom-Json | ForEach-Object { $_ })
+    $missing = @($PermSpecs | Where-Object { ($_ -replace '=Role$', '') -notin $have })
+    if ($missing.Count -eq 0) {
+        Write-Skip "Graph permissions ($($PermSpecs.Count) already on the app)"
+        return 0
+    }
+    az ad app permission add --id $AppId --api $GraphAppId --api-permissions $missing | Out-Null
+    return $missing.Count
+}
+
 function Read-Value([string]$Prompt, [string]$Current) {
     if ($Current) { return $Current }
     if ($NonInteractive) { return "" }
@@ -550,6 +585,15 @@ $acrSection
 `$AssignManagedIdentity = `$false
 # Cloudflare read-only API token; becomes the secure env var CLOUDFLARE_API_TOKEN (blank = not set).
 `$CloudflareApiToken    = ""
+# BL-109, D-0112 -- enterprise secrets in Azure Key Vault. Both blank = unchanged.
+# ONE user-assigned identity for ACR pull (no registry password), Key Vault and the AWS trust. deploy-aci.ps1
+# creates it in `$ResourceGroup when it is missing, and never deletes it: unlike a system-assigned identity its
+# principal id survives every redeploy. `$AssignManagedIdentity is ignored when this is set.
+`$ManagedIdentityName   = "$ManagedIdentityName"
+# Name of the Key Vault (RBAC mode) that holds every secret; the customer config names them as `${kv:secret-name}
+# and the agent reads them at start-up. Created by Prepare-Tenant.ps1 -KeyVaultName. Needs `$ManagedIdentityName and
+# `$CustomerConfigPath. The values are stored by hand: az keyvault secret set --vault-name <name> --name <secret> ...
+`$KeyVaultName          = "$KeyVaultName"
 "@
     Set-Content -Path $ConfigOutPath -Value $configContent -Encoding UTF8
     return (Resolve-Path $ConfigOutPath).Path
@@ -689,8 +733,8 @@ if ($DryRun) {
     }
 
     Write-Info "Adding Microsoft Graph permissions..."
-    az ad app permission add --id $app.appId --api $GraphAppId --api-permissions $permSpecs.ToArray() | Out-Null
-    Write-Ok "Graph permissions added"
+    $addedPerms = Add-MissingGraphPermission -AppId $app.appId -PermSpecs $permSpecs.ToArray()
+    Write-Ok "Graph permissions added: $addedPerms of $($permSpecs.Count) were missing"
 
     Write-Info "Granting admin consent (requires Application Administrator)..."
     $consentGranted = $false
@@ -859,6 +903,29 @@ if ($DryRun) {
             --account-key $storageKey --quota 5 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "File share creation failed." }
         Write-Ok "File share '$FileShareName' created (5 GiB quota)"
+    }
+}
+
+# Step 6b (BL-109, D-0112): the Key Vault of the enterprise secrets, in the resource group step 6 made sure of.
+# It is made here, not in deploy-aci.ps1, because the operator must store the secret values BEFORE the first
+# deploy (its pre-flight checks that every secret name exists), and this script runs first.
+if ($KeyVaultName) {
+    Write-Step "6b/8" "Key Vault '$KeyVaultName' (RBAC mode, soft delete, purge protection)"
+    if ($DryRun) {
+        Write-Info "DRY RUN: would ensure Key Vault '$KeyVaultName' in '$ResourceGroup' ($Location) with RBAC authorization, 90-day soft delete and purge protection."
+    } else {
+        $vaultId = $null
+        try { $vaultId = az keyvault show --name $KeyVaultName --query id --output tsv 2>$null } catch {}
+        if ($LASTEXITCODE -eq 0 -and $vaultId) {
+            Write-Skip "Key Vault '$KeyVaultName'"
+        } else {
+            az keyvault create --name $KeyVaultName --resource-group $ResourceGroup --location $Location `
+                --enable-rbac-authorization true --enable-purge-protection true --retention-days 90 --output none
+            if ($LASTEXITCODE -ne 0) { throw "Key Vault creation failed for '$KeyVaultName' (the name is global; 3-24 characters; need Contributor on '$ResourceGroup')." }
+            Write-Ok "Key Vault '$KeyVaultName' created (RBAC mode, soft delete 90 days, purge protection on)"
+        }
+        Write-Info "To store a value, your account needs the role 'Key Vault Secrets Officer' on the vault, then:"
+        Write-Info "  az keyvault secret set --vault-name $KeyVaultName --name <secret-name> --value <value>   (names: see the runbook)"
     }
 }
 
@@ -1398,6 +1465,8 @@ if ($LlmBackend -eq "azure_openai") {
 Write-Host "  Teams mode    : $TeamsMode"
 if ($TeamsMode -ne "none" -and -not $TeamsWebhookUrl) { Write-Host "  Teams         : (disabled - no webhook provided)" -ForegroundColor Yellow }
 if ($BootstrapUrl) { Write-Host "  Bootstrap     : override -> $BootstrapUrl (deploy-aci.ps1 PROVIDER default overridden)" -ForegroundColor Yellow }
+if ($KeyVaultName) { Write-Host "  Key Vault     : $KeyVaultName (store the secret values with az keyvault secret set; names in the runbook)" }
+if ($ManagedIdentityName) { Write-Host "  Identity      : $ManagedIdentityName (user-assigned; deploy-aci.ps1 creates it and prints the principal id for the AWS trust)" }
 if ($AcrPullPassword) { Write-Host "  ACR password  : supplied -- deploy-aci.ps1 will not prompt for it" } else { Write-Host "  ACR password  : not supplied -- deploy-aci.ps1 will prompt for it (unless -NonInteractive there too)" -ForegroundColor Yellow }
 Write-Host ""
 if ($DryRun) {

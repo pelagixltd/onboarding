@@ -9,11 +9,23 @@
 #   1. Paths are ABSOLUTE. A relative path resolves against the directory of THIS file
 #      (/app/config/audit/customer), where the image's own files are not. Files baked into
 #      the image live in /app/config; the share is mounted at /app/config/audit.
-#   2. No secret value is written here. A secret is a ${VAR} (a secure env var of the
-#      container, set by deploy-aci.ps1) or a JSON file on the share (slack-secret.json,
-#      jira-secret.json: $CustomerSecretFiles in easysoc-deploy.config.ps1).
+#   2. No secret value is written here. A secret is ${kv:<secret-name>}: the agent reads it
+#      from the Azure Key Vault named in key_vault: below at start-up, with the container's
+#      user-assigned managed identity (BL-109, D-0112). Set $ManagedIdentityName and
+#      $KeyVaultName in easysoc-deploy.config.ps1; the operator stores each value with
+#      `az keyvault secret set`. Every ${kv:...} name below must exist in the vault, or the
+#      agent stops at start-up naming the secret: delete a block you do not use (the LLM
+#      backend you do not use, enrichment keys, cloudflare).
+#      Without a vault (BL-104): replace each ${kv:...} by a ${VAR} (a secure env var that
+#      deploy-aci.ps1 sets) and give slack/jira secret_path again.
 #   3. Every value below that is not a ${VAR} is a placeholder: replace it with the customer's.
 # ============================================================
+
+# The vault the ${kv:...} names below are read from. The agent reads it with the managed identity of the
+# container (AZURE_CLIENT_ID is set by deploy-aci.ps1). The role "Key Vault Secrets User" on the vault is
+# assigned to that identity by deploy-aci.ps1.
+key_vault:
+  uri: "https://<vault-name>.vault.azure.net/"
 
 customer_id: "${SOC_CUSTOMER_ID}"
 case_backend: "${SOC_CASE_BACKEND:-xdr}"
@@ -38,19 +50,36 @@ harness:
 
 investigation:
   finish_on_question: true
+  # BL-108, D-0111: auto (default) resolves a benign or fp verdict from confidence 41 and a true positive with no [ACTIVE] or
+  # [UNINVESTIGATED] item; manual never resolves: the incident stays open, tagged EasySOC:AwaitingReview, for a person.
+  # An open verdict carries EasySOC:Verdict:<verdict>, and EasySOC:Active for a live true positive. XDR only.
+  case_closure: auto
+
+# BL-115, D-0116: the Supervisor's web_fetch tool, off by default. When on, the Supervisor can fetch ONE public vendor
+# documentation page as text, to name an app, tool, service or error code exactly. https only, a host in allowed_hosts exactly
+# (a sub-host counts as another host), port 443, no query string, at most 3 redirects held to the same rules, never a URL that
+# holds a value of the case. A page with instructions to the agent is dropped. The call is audited without the page text.
+# enabled: true with an empty allowed_hosts is a start-up error. Read by the production agent only.
+supervisor:
+  web_fetch:
+    enabled: false
+    allowed_hosts: [learn.microsoft.com, support.microsoft.com, docs.aws.amazon.com, developers.cloudflare.com, docs.github.com, docs.gitlab.com, help.okta.com, support.atlassian.com]
+    max_bytes: 200000      # raw response cap
+    max_chars: 12000       # text returned to the model
+    timeout_seconds: 15
 
 # ---------------------------------------------------------------------------
-# LLM (keys come from the container's secure env vars)
+# LLM (keys come from Key Vault; delete the block of the backend you do not use)
 # ---------------------------------------------------------------------------
 llm_backend: "${LLM_BACKEND:-anthropic}"
 
 anthropic:
-  api_key: "${ANTHROPIC_API_KEY}"
+  api_key: "${kv:anthropic-api-key}"
   model: "claude-sonnet-4-6"
   base_url: "${ANTHROPIC_BASE_URL}"
 
 azure_openai:
-  api_key: "${AZURE_OPENAI_API_KEY}"
+  api_key: "${kv:azure-openai-api-key}"
   endpoint: "${AZURE_OPENAI_ENDPOINT}"
   deployment: "${AZURE_OPENAI_DEPLOYMENT:-gpt-5.4}"
   model: "${AZURE_OPENAI_DEPLOYMENT:-gpt-5.4}"
@@ -65,8 +94,8 @@ siem:
   backend: "microsoft"
   tenant_id: "${MS_TENANT_ID}"
   client_id: "${MS_CLIENT_ID}"
-  client_secret: "${MS_CLIENT_SECRET}"
-  sentinel_workspace_id: "${MS_SENTINEL_WORKSPACE}"
+  client_secret: "${kv:ms-client-secret}"
+  sentinel_workspace_id: "${kv:sentinel-workspace-id}"
   max_results: 200
   sweep_max_results: 100
   timeout_seconds: 30
@@ -75,7 +104,7 @@ siem:
 microsoft:
   tenant_id: "${MS_TENANT_ID}"
   client_id: "${MS_CLIENT_ID}"
-  client_secret: "${MS_CLIENT_SECRET}"
+  client_secret: "${kv:ms-client-secret}"
   subscription_id: "${MS_SUBSCRIPTION_ID}"
 
 xdr:
@@ -87,11 +116,11 @@ xdr:
 sentinel:
   tenant_id: "${MS_TENANT_ID}"
   client_id: "${MS_CLIENT_ID}"
-  client_secret: "${MS_CLIENT_SECRET}"
+  client_secret: "${kv:ms-client-secret}"
   subscription_id: "${MS_SUBSCRIPTION_ID}"
   resource_group: "${MS_SENTINEL_RESOURCE_GROUP}"
   workspace_name: "${MS_SENTINEL_WORKSPACE_NAME}"
-  workspace_id: "${MS_SENTINEL_WORKSPACE}"
+  workspace_id: "${kv:sentinel-workspace-id}"
   tag_prefix: "EasySOC"
   incident_filter: 'Status != "Closed"'
   service_principal_object_id: "${MS_SENTINEL_SP_OBJECT_ID}"
@@ -101,7 +130,7 @@ sentinel:
 # ---------------------------------------------------------------------------
 bootstrap:
   url: "${BOOTSTRAP_URL}"
-  token: "${BOOTSTRAP_TOKEN}"
+  token: "${kv:bootstrap-token}"
   license_check_mode: "per_investigation"
   license_check_interval_seconds: 3600
   grace_period_seconds: 900
@@ -114,18 +143,19 @@ telemetry:
   issue_summary: true
 
 enrichment:
-  virustotal_api_key: "${VIRUSTOTAL_API_KEY}"
-  abuseipdb_api_key: "${ABUSEIPDB_API_KEY}"
-  ipinfo_token: "${IPINFO_TOKEN}"
+  virustotal_api_key: "${kv:virustotal-api-key}"
+  abuseipdb_api_key: "${kv:abuseipdb-api-key}"
+  ipinfo_token: "${kv:ipinfo-token}"
   timeout_seconds: 10
 
 # ---------------------------------------------------------------------------
 # Slack replaces the teams: block (no teams: block here, so no Teams card template).
-# secret_path: JSON file {"bot_token": "xoxb-..."} on the share, uploaded by deploy-aci.ps1
-# ($CustomerSecretFiles). diagnostic_channel_id is required (D-0098).
+# secret: the JSON text {"bot_token": "xoxb-..."}, stored in Key Vault as the secret "slack-secret"
+# (secret_path, a JSON file on the share, still works; give one of the two). diagnostic_channel_id is
+# required (D-0098).
 # ---------------------------------------------------------------------------
 slack:
-  secret_path: "/app/config/audit/customer/slack-secret.json"
+  secret: "${kv:slack-secret}"
   policy: per_pass
   default_channel_id: "C0XXXXXXXXX"
   diagnostic_channel_id: "C0YYYYYYYYY"
@@ -139,14 +169,15 @@ slack:
 
 # ---------------------------------------------------------------------------
 # Jira holds the report of a case; Slack gets the message and the ticket link.
-# secret_path: JSON file {"email": "...", "api_token": "..."} (auth: api_token) on the share.
+# secret: the JSON text {"email": "...", "api_token": "..."} (auth: api_token), stored in Key Vault as the
+# secret "jira-secret" (secret_path, a JSON file on the share, still works; give one of the two).
 # ---------------------------------------------------------------------------
 jira:
   site_url: "https://example.atlassian.net"
   project_key: "SOC"
   issue_type: "Task"
   auth: api_token
-  secret_path: "/app/config/audit/customer/jira-secret.json"
+  secret: "${kv:jira-secret}"
   priority_by_severity:
     high: High
     medium: Medium
@@ -156,9 +187,10 @@ jira:
     - easysoc
 
 # ---------------------------------------------------------------------------
-# AWS side sources (read-only). No static keys. The container's system-assigned managed
-# identity ($AssignManagedIdentity = $true in easysoc-deploy.config.ps1) gets an Entra
-# token for `audience`; AWS exchanges it for the hub role, and each account assumes its own
+# AWS side sources (read-only). No static keys. The container's user-assigned managed
+# identity ($ManagedIdentityName in easysoc-deploy.config.ps1; it survives every redeploy, a system-
+# assigned one does not) gets an Entra token for `audience`. The `sub` of the AWS trust is that identity's
+# principal id, which deploy-aci.ps1 prints; AWS exchanges it for the hub role, and each account assumes its own
 # read role from the hub role. The AWS side (OIDC provider, hub role, account roles) is a
 # one-time setup, see the runbook "Enterprise Deploy to Container Instances".
 # ---------------------------------------------------------------------------
@@ -181,10 +213,10 @@ aws:
   cloudtrail_delivery_slack_minutes: 20
 
 # ---------------------------------------------------------------------------
-# Cloudflare (read-only token). $CloudflareApiToken in easysoc-deploy.config.ps1 becomes
-# the secure env var CLOUDFLARE_API_TOKEN. Remove this block when the customer has no zone.
+# Cloudflare (read-only token), stored in Key Vault as "cloudflare-api-token". Remove this block when
+# the customer has no zone.
 # ---------------------------------------------------------------------------
 cloudflare:
   enabled: true
-  api_token: "${CLOUDFLARE_API_TOKEN}"
+  api_token: "${kv:cloudflare-api-token}"
   account_id: ""

@@ -18,6 +18,6 @@ The onboarding has three phases:
 |---|---|---|
 | **A — Tenant prerequisites** | Partner engineer | Stand up XDR, Sentinel, the Teams channel, and the Azure AI Foundry inference endpoint; ensure licensing, admin roles, and an Azure subscription are in place. |
 | **B — App registration + storage** | `Prepare-Tenant.ps1` | App registration, Graph permissions, admin consent, client secret, storage account + Files share, Sentinel Reader role; writes `easysoc-deploy.config.ps1`. |
-| **C — Container deployment** | `deploy-aci.ps1` | Pulls the agent image, injects env vars, mounts the audit volume, and starts the container. |
+| **C — Container deployment** | `deploy-aci.ps1` | Checks the container definition and the image tag, pulls the agent image (with the registry password, or by managed identity when the registry is in the identity's tenant), injects env vars, mounts the audit volume, and starts the container. A deployment with Key Vault and a user-assigned identity (optional) is described in the Preparation Guide §2b. |
 
 Start with **[Tenant Prerequisites](./Tenant%20Prerequisites.md)**, then follow the **[Partner Tenant Preparation Guide](./Partner%20Tenant%20Preparation%20Guide.md)**.

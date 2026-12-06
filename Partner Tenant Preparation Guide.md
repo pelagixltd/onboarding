@@ -1,12 +1,12 @@
-# EasySOC — Partner Tenant Preparation Guide v17
+# EasySOC — Partner Tenant Preparation Guide v18
 
 > **Audience:** Partner technical engineer
 > **Purpose:** The engineering run procedure — prepare a customer tenant and deploy the agent container using the two provided scripts (`Prepare-Tenant.ps1` + `deploy-aci.ps1`)
 > **Scope:** Procedure only. This guide assumes the tenant is already ready.
 > - Tenant readiness (resources/licenses/services + pre-flight checklist) → **[Tenant Prerequisites](./Tenant%20Prerequisites.md)**
 > - What the agent can access, what leaves the tenant, app permissions, egress → **[Tenant Data Sovereignty and Access](./Tenant%20Data%20Sovereignty%20and%20Access.md)**
-> **Last updated:** 2026-09-20
-> **Supersedes:** Partner Tenant Preparation Guide v16 — Step 3 now names the three audit resources the script creates in the customer tenant — the Data Collection Endpoint `dce-easysoc-<customer-id>`, the Data Collection Rule `dcr-easysoc-<customer-id>`, and the `EasySOC_Audit_CL` custom table in the customer’s own Log Analytics workspace — together with the **Monitoring Metrics Publisher** assignment scoped to that one rule. Adds the instruction to re-run Step 3 after an EasySOC update that changes the audit schema: the script now upgrades an existing table or rule that is short of columns instead of reporting it as already present. None of this was documented before; the script has been creating these resources for some time.
+> **Last updated:** 2026-12-06
+> **Supersedes:** Partner Tenant Preparation Guide v17 — `deploy-aci.ps1` chooses a registry-password pull or an identity pull by tenant, renders and checks the manifest before it deletes the running container, prints a recovery command when the create fails, and has `-RenderOnly`; new §2b describes the enterprise deployment (Key Vault, user-assigned identity, AWS) with its start-up order; Step 6, Step 7 and the troubleshooting table are updated. v17: Partner Tenant Preparation Guide v16 — Step 3 now names the three audit resources the script creates in the customer tenant — the Data Collection Endpoint `dce-easysoc-<customer-id>`, the Data Collection Rule `dcr-easysoc-<customer-id>`, and the `EasySOC_Audit_CL` custom table in the customer’s own Log Analytics workspace — together with the **Monitoring Metrics Publisher** assignment scoped to that one rule. Adds the instruction to re-run Step 3 after an EasySOC update that changes the audit schema: the script now upgrades an existing table or rule that is short of columns instead of reporting it as already present. None of this was documented before; the script has been creating these resources for some time.
 > **Prior:** v15 added `-TenantSku`. v14 changed report delivery to ride the webhook POST instead of Graph. v12 added `-CaseBackend` and `-TeamsMode`. v11 added the Azure OpenAI backend and documented the Bootstrap-override parameters.
 
 ---
@@ -227,7 +227,7 @@ Put `deploy-aci.ps1` and the generated `easysoc-deploy.config.ps1` in the same f
 $AcrPullPassword = "<ACR-PULL-TOKEN-PASSWORD-FROM-EASYSOC>"   # ships blank
 ```
 
-It is **blank as shipped**; if you leave it empty the script stops immediately with `AcrPullPassword is required (PROVIDER section).` and the container is never created. No other values in `deploy-aci.ps1` need editing — the image tag default is correct and everything customer-specific comes from the config file.
+It is **blank as shipped**; if you leave it empty the script stops immediately with `AcrPullPassword is required` and the container is never created. The registry belongs to EasySOC, not to the customer's tenant, so the image is always pulled with this password. (A pull by managed identity works only when the registry is in the identity's own tenant; the script checks this and says so, see §2b.) No other values in `deploy-aci.ps1` need editing — the image tag default is correct and everything customer-specific comes from the config file.
 
 > **Anthropic backend (default):** if no Azure AI Foundry endpoint was configured, `easysoc-deploy.config.ps1` leaves `$AnthropicApiKey` blank; `deploy-aci.ps1` then uses the EasySOC-provided POC key from its PROVIDER section. Confirm one of the two is present, or the deploy step will stop with "AnthropicApiKey is required".
 >
@@ -249,12 +249,17 @@ az storage account show --name <STORAGE-ACCOUNT-NAME> --resource-group rg-easyso
 ```
 
 The script will:
-1. Load `easysoc-deploy.config.ps1` and validate required values (including `$AcrPullPassword`)
+1. Load `easysoc-deploy.config.ps1`, validate required values and decide how the image is pulled (the output shows `Registry pull: password (…)` or `Registry pull: identity (…)`; the password, `$AcrPullPassword`, is required for a password pull)
 2. Register `Microsoft.ContainerInstance` (no-op if already registered)
 3. Fetch the storage account key
-4. Delete the existing container instance if present (ACI does not support in-place updates)
-5. Create a new container instance with all environment variables and the Azure Files volume mounted at `/app/audit`, plus Log Analytics logging enabled if a workspace key was retrieved in Step 3 (the console output shows `Log Analytics logging: enabled` or `disabled`)
-6. Wait 10 seconds and print startup logs
+4. Render the container definition and check it **before touching anything running**: the manifest is well formed and the image tag exists in the registry. A failed check stops the script and the existing container instance is left as it is
+5. Delete the existing container instance if present (ACI does not support in-place updates)
+6. Create a new container instance with all environment variables and the Azure Files volume mounted at `/app/config/audit`, plus Log Analytics logging enabled if a workspace key was retrieved in Step 3 (the console output shows `Log Analytics logging: enabled` or `disabled`)
+7. Wait 10 seconds and print startup logs
+
+To see steps 1 and 4 without deploying anything, run `.\deploy-aci.ps1 -RenderOnly`: it prints the registry-credential part of the definition (password redacted) and makes no Azure or network call.
+
+**If the create fails** (step 6), the old instance is already deleted. The script keeps the rendered definition and prints the exact command that creates the instance from it: `az container create --resource-group <rg> --file "<path>" --output none`. Fix the cause in the error above it, run that command, then delete the folder named in the message — the file holds the registry password and the storage key.
 
 ### Step 7 — Confirm the container is running
 
@@ -276,6 +281,8 @@ az container logs --resource-group rg-easysoc-poc --name soc-agent
 ```powershell
 az container logs --resource-group rg-easysoc-poc --name soc-agent --follow
 ```
+
+> `az container logs` can return `InternalServerError` (HTTP 500) on Azure Container Instances. The same lines are in `ContainerInstanceLog_CL` in the customer's Log Analytics workspace (a few minutes after start-up) when Log Analytics logging was enabled at deploy time.
 
 The agent polls for new incidents periodically. You should see log lines such as:
 
@@ -313,6 +320,51 @@ Use the same two commands (with `pre_enrichment_bundles.yaml`/`--path pre_enrich
 
 ---
 
+## 2b. Enterprise deployment — Key Vault, user-assigned identity, AWS (optional)
+
+Use this when the customer wants no secret value in the container definition, or wants the agent to read AWS. A deployment without `$ManagedIdentityName` and `$KeyVaultName` in `easysoc-deploy.config.ps1` is the one described in Steps 1–8 and is unchanged.
+
+**Who logs in how**
+
+| Need | Login | Credential lives |
+|---|---|---|
+| Image from the registry | the registry password EasySOC gave you, when the registry is in another tenant than the customer's (always the case for a partner deployment); the identity only when the registry is in the identity's tenant | `$AcrPullPassword` in `easysoc-deploy.config.ps1`, never in a repo |
+| Key Vault secrets | one user-assigned managed identity, role `Key Vault Secrets User` on the vault | none (an Entra token) |
+| Graph and Log Analytics | the app registration's client secret | a vault secret (`ms-client-secret`) |
+| AWS (read-only) | the identity gets an Entra token for the audience app, then `AssumeRoleWithWebIdentity` on a hub role, then a read role per account | none |
+| Slack, Jira, LLM, threat-intel keys | tokens and keys | the vault |
+| Prompt bundle and licence | the per-tenant licence token | a vault secret (`bootstrap-token`) |
+
+**Setup.** Run `Prepare-Tenant.ps1` with `-KeyVaultName <vault-name> -ManagedIdentityName <identity-name>`: it creates the vault (RBAC mode) and writes both names into the config file. Store each secret with `az keyvault secret set --vault-name <vault-name> --name <secret-name> --value <value>` (your account needs `Key Vault Secrets Officer` on the vault), then blank the same values in `easysoc-deploy.config.ps1`. Copy `customer.enterprise.example.yaml`, replace its placeholders, and point `$CustomerConfigPath` at it. A secret in that file is written `${kv:<secret-name>}`, never as a value. In the config file also set `$AcrTenantId = "<registry-tenant-id>"` (or `$AcrResourceId`) so the script can tell whether the registry is in the identity's tenant.
+
+**What `deploy-aci.ps1` does differently**
+- It prints `Registry pull: identity (…)` or `Registry pull: password (…)` with the reason. A password pull without `$AcrPullPassword` stops the script before any change.
+- It assigns `Key Vault Secrets User` on the vault to the identity, and `AcrPull` on the registry only in identity-pull mode.
+- It renders the manifest (apiVersion `2021-10-01`), checks it and checks that the image tag exists, and only then deletes the running container group. `.\deploy-aci.ps1 -RenderOnly` does the render and the manifest checks and prints the `imageRegistryCredentials` block (password redacted) with no `az` and no network call.
+- If the create fails after the delete, it keeps the manifest and prints `az container create --resource-group <rg> --file "<path>" --output none`. Run that after you fix the cause, then delete the folder: it holds the registry password and the storage key.
+
+**AWS trust (once per customer, not done by the script).** Create an Entra app whose Application ID URI is the `audience` of the config (`Prepare-Tenant.ps1` sets it to `api://<app-id>`). In the AWS hub account create an IAM OIDC provider for `https://sts.windows.net/<customer-tenant-id>/` with the same audience, a hub role whose trust policy allows `sts:AssumeRoleWithWebIdentity` for that provider with conditions `aud` = the audience and `sub` = the identity's **principal id** (`deploy-aci.ps1` prints it), and a read role in each account that trusts the hub role. The principal id of a user-assigned identity stays the same on every redeploy; a system-assigned one changes each time, which is why this deployment does not use it.
+
+**Start-up order and the line that proves each step** (`az container logs -g <rg> -n soc-agent`; if that call returns an `InternalServerError`, read the same lines from `ContainerInstanceLog_CL` in the Log Analytics workspace, a few minutes after start-up)
+
+| # | Step | Proof |
+|---|---|---|
+| 1 | The image is pulled | container state `Running`; `InaccessibleImage` = identity pull across tenants, use the password |
+| 2 | The agent starts; `AZURE_CLIENT_ID` names the identity | first agent log lines |
+| 3 | `${kv:…}` names are read from the vault | `Key Vault https://<vault-name>.vault.azure.net/: N secret(s) read: <names>` (names only). `HTTP 403` = role missing or not propagated yet, `HTTP 404` = name not in the vault |
+| 4 | Share files and LLM client load | `Pre-enrichment bundles loaded: N signatures`, `LLM provider: …` |
+| 5 | Graph, XDR and Log Analytics checks (client secret) | `Telemetry coverage assessment: N gap(s) recorded (M critical)` |
+| 6 | AWS probe: Entra token, hub role, account roles | `Tool availability probe: no HTTP-API tool confirmed unavailable`; `aws_inventory.json` on the share lists each account (steps 5 and 6 run in the background) |
+| 7 | Polling starts | `SOC agent started [backend=…]. Polling every 5s.` |
+| 8 | Licence check and prompt bundle | `Prompt bundle fetched from bootstrap endpoint: v<version>` and no `Startup license validation failed` |
+| 9 | Start-up message to the Slack diagnostic channel | a message in `diagnostic_channel_id` |
+
+**Switching an existing deployment from a system-assigned identity.** (1) Create the vault and the user-assigned identity. (2) Store the secrets in the vault and blank them in the config file. (3) Replace each secret in the customer `config.yaml` by `${kv:<name>}` and add `key_vault.uri`. (4) Set `$ManagedIdentityName`, `$KeyVaultName`, `$CustomerConfigPath` and `$AcrTenantId`; remove `$AssignManagedIdentity`. (5) Use an image that reads `${kv:…}`. (6) Run `.\deploy-aci.ps1 -RenderOnly`, then the real run. (7) In the hub role's trust policy, replace the `sub` condition by the new principal id and restart the container (`az container restart`). (8) Walk the table above. The agent is down between the delete and the create: do it in a quiet hour.
+
+**Config keys of the customer file** (the example file is the reference): `audience: enterprise`, `key_vault.uri`, `${kv:<name>}` references, `slack.secret` and `jira.secret` (`secret_path` still works, give one of the two), `bootstrap.prompt_bundle_version` (`"latest"` or a pinned tag such as `"v<x.y.z>"`), `aws.web_identity.role_arn` and `aws.web_identity.audience`, `investigation.case_closure` (`auto` or `manual`), `supervisor.web_fetch` (off by default).
+
+---
+
 ## 3. Verification Checklist
 
 | Check | Command / Action | Expected Result |
@@ -334,7 +386,13 @@ Use the same two commands (with `pre_enrichment_bundles.yaml`/`--path pre_enrich
 
 | Symptom | Likely Cause | Fix |
 |---|---|---|
-| `AcrPullPassword is required (PROVIDER section).` when running `deploy-aci.ps1` | The ACR pull token was not pasted into `$AcrPullPassword` in the PROVIDER section — it ships blank | Open `deploy-aci.ps1`, set `$AcrPullPassword` to the ACR pull-token password EasySOC provided, then re-run |
+| `InaccessibleImage` when the container is created with `Registry pull: identity` | A pull by managed identity needs the registry in the identity's tenant; a registry in another tenant cannot be pulled that way | Set `$AcrTenantId` (or `$AcrResourceId`) correctly so the script chooses `password`, and set `$AcrPullPassword` |
+| `InvalidImageRegistryCredentialType` | An old `deploy-aci.ps1` (manifest apiVersion `2019-12-01`) with an identity as registry credential | Use the current `deploy-aci.ps1` (apiVersion `2021-10-01`) |
+| `Image check failed: tag … is not in registry …` or `rejected the pull credentials` | The image tag does not exist in the registry, or the pull password is wrong. The running container was not touched | Fix `$ImageTag` or `$AcrPullPassword` and run again |
+| `The rendered manifest is not valid` | A value in the config contains a double quote or another character that breaks the container definition. The running container was not touched | Fix the value named in the message |
+| `az container create failed ... Recovery: az container create ...` | The create failed after the old instance was deleted | Fix the cause shown above the message, run the printed command, then delete the folder it names |
+| `az container logs` returns `InternalServerError` | An Azure Container Instances logs-backend problem, not the agent | Read the lines from `ContainerInstanceLog_CL` in Log Analytics |
+| `AcrPullPassword is required` when running `deploy-aci.ps1` | The ACR pull token was not pasted into `$AcrPullPassword` in the PROVIDER section — it ships blank | Open `deploy-aci.ps1`, set `$AcrPullPassword` to the ACR pull-token password EasySOC provided, then re-run |
 | `SubscriptionNotFound` during storage account creation (but `az group` commands work) | `Microsoft.Storage` resource provider not registered — storage-RP calls return this misleading error on clean subscriptions | The current script auto-registers it; if you hit this on a manual step, run `az provider register --namespace Microsoft.Storage --wait`, then re-run `Prepare-Tenant.ps1` |
 | `Prepare-Tenant.ps1` reports a storage account name is "already exists in resource group X" and asks to reuse it | Storage account names are globally unique across Azure, not just the target resource group — the script found an account with this exact name elsewhere in the subscription (e.g. a partial prior run) | Answer **Y** to reuse it in place (the generated config's `$StorageResourceGroup` will reflect the actual resource group), or **n** and supply a different `-StorageAccountName` |
 | `Prepare-Tenant.ps1` warns a storage account name is unavailable but isn't visible via `show`/`list` in this subscription | Azure's global name reservation for storage accounts can outlive a previously **deleted** account with the same name for a period — this is not a resource this subscription can see or manage | Enter a different name when prompted (the script asks immediately, no need to restart from Step 1) |

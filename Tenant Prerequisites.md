@@ -1,12 +1,12 @@
-# EasySOC — Tenant Prerequisites v12
+# EasySOC — Tenant Prerequisites v13
 
 > **Audience:** Partner technical engineer responsible for customer tenant preparation
 > **Purpose:** Definitive checklist of the **resources, licenses, and services that must already exist** in the customer's Microsoft 365 / Azure tenant before EasySOC onboarding begins
 > **Scope:** Prerequisites only — the "is the tenant ready?" gate.
 > - The step-by-step run procedure is in **[Partner Tenant Preparation Guide](./Partner%20Tenant%20Preparation%20Guide.md)**.
 > - The agent's access rights, the data it touches, what leaves the tenant, and the egress allow-list are in **[Tenant Data Sovereignty and Access](./Tenant%20Data%20Sovereignty%20and%20Access.md)**.
-> **Last updated:** 2026-09-20
-> **Supersedes:** Tenant Prerequisites v11 — §6 adds the **`Microsoft.Insights`** resource provider and the `monitor-control-service` Azure CLI extension, both needed for the audit Data Collection Endpoint and Rule, and names the three audit resources the script creates in the customer tenant. Adds the re-run instruction: a tenant prepared before 2026-09-20 declares 10 of the 24 `EasySOC_Audit_CL` columns, and the other 14 are discarded on ingest with HTTP 204 and no error in any log — one re-run of the preparation script fixes it.
+> **Last updated:** 2026-12-06
+> **Supersedes:** Tenant Prerequisites v12 — new §8a lists what the enterprise deployment (Key Vault, user-assigned identity, AWS) needs; §8 says when the image is pulled by password. v12: Tenant Prerequisites v11 — §6 adds the **`Microsoft.Insights`** resource provider and the `monitor-control-service` Azure CLI extension, both needed for the audit Data Collection Endpoint and Rule, and names the three audit resources the script creates in the customer tenant. Adds the re-run instruction: a tenant prepared before 2026-09-20 declares 10 of the 24 `EasySOC_Audit_CL` columns, and the other 14 are discarded on ingest with HTTP 204 and no error in any log — one re-run of the preparation script fixes it.
 > **Prior:** v9 removed `Sites.ReadWrite.All` / same-tenant Graph requirement for report delivery — see v10's own superseded history for detail. v8 added §0a (choosing a case backend) and reworked §2/§3/§4/§7/§9 to be conditional on `-CaseBackend`/`-TeamsMode`. v7 added §5a, an Azure OpenAI alternative to the Anthropic/Foundry inference backend (`-LlmBackend azure_openai`).
 
 ---
@@ -201,10 +201,25 @@ For completeness — these are handed to you, not prepared in the tenant:
 | Item | Used as | Notes |
 |---|---|---|
 | Agent container image | `easysoccr-gyfwc2acakhmg5h0.azurecr.io/soc-agent` | Pulled at deploy time |
-| ACR pull token | `$AcrPullPassword` | **You must paste it into the PROVIDER section of `deploy-aci.ps1` before deploying** — the script ships with `$AcrPullPassword` **blank** and stops with `AcrPullPassword is required (PROVIDER section).` if it is left empty (see Preparation Guide Step 4) |
+| ACR pull token | `$AcrPullPassword` | **You must paste it into the PROVIDER section of `deploy-aci.ps1` before deploying** — the script ships with `$AcrPullPassword` **blank** and stops with `AcrPullPassword is required` if it is left empty (see Preparation Guide Step 4). The registry is not in the customer's tenant, so the image is pulled with this password; a pull by managed identity works only for a registry in the identity's own tenant (see §8a) |
 | EasySOC license token | `BOOTSTRAP_TOKEN` | Per-tenant; license validation + runtime prompt delivery |
 | EasySOC control endpoint URL | `BOOTSTRAP_URL` | License, prompt bundle, telemetry/TI submission |
 | Anthropic API key (POC only) | `ANTHROPIC_API_KEY` | Only if not using customer Foundry (see §5) |
+
+---
+
+## 8a. Enterprise deployment prerequisites (only with `-KeyVaultName` / `-ManagedIdentityName`)
+
+Skip this section for a deployment without Key Vault and a user-assigned identity. The procedure is in Preparation Guide §2b.
+
+| Item | Needed because | Notes |
+|---|---|---|
+| Permission to create a Key Vault and a user-assigned managed identity in the resource group | `Prepare-Tenant.ps1` creates the vault (RBAC mode, purge protection on); `deploy-aci.ps1` creates the identity | The vault name is global, 3–24 characters |
+| `Owner` or `User Access Administrator` on the vault (and on the registry, for an identity pull) | `deploy-aci.ps1` assigns `Key Vault Secrets User` (and `AcrPull`) to the identity | `Contributor` alone cannot assign roles |
+| `Key Vault Secrets Officer` on the vault for the engineer's account | To store each secret with `az keyvault secret set` | |
+| The registry's tenant id (`$AcrTenantId`) or resource id (`$AcrResourceId`) | The script pulls the image by identity only when the registry is in the identity's tenant, otherwise by the registry password | For a registry in EasySOC's tenant the pull is always by password: keep the ACR pull-token password |
+| AWS (only with `aws:` in the config): an Entra app for the audience, an IAM OIDC provider for `https://sts.windows.net/<customer-tenant-id>/`, a hub role and a read role per account | The agent reads AWS with an Entra token for the identity, exchanged for the hub role | Done once by whoever owns the AWS account; the trust names the identity's principal id |
+| Slack bot token and Jira API token, stored in the vault | The enterprise deployment reports to the customer's own Slack workspace and Jira site | Secret names `slack-secret` and `jira-secret` |
 
 ---
 
