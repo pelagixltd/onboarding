@@ -81,11 +81,25 @@ anthropic:
 azure_openai:
   api_key: "${kv:azure-openai-api-key}"
   endpoint: "${AZURE_OPENAI_ENDPOINT}"
-  deployment: "${AZURE_OPENAI_DEPLOYMENT:-gpt-5.4}"
-  model: "${AZURE_OPENAI_DEPLOYMENT:-gpt-5.4}"
+  # The deployment every call uses, and for any role group not set under roles below.
+  deployment: "${AZURE_OPENAI_DEPLOYMENT:-gpt-6.1-sol}"
+  model: "${AZURE_OPENAI_DEPLOYMENT:-gpt-6.1-sol}"
   api_version: "2024-12-01-preview"
   api: "${AZURE_OPENAI_API:-}"
   reasoning_effort: "${AZURE_OPENAI_REASONING_EFFORT:-}"
+  # Optional: one deployment per role group, all on this endpoint and key. A group left out uses `deployment` above;
+  # a group without reasoning_effort uses the value above. The agent logs one line per group at start-up.
+  #   supervisor:  the Supervisor loop and its final call
+  #   specialists: the specialist analysts and correlation
+  #   auxiliary:   issue summary, customer facts, reply classifier, info-request brief, case-history facts
+  # The environment beats this block: AZURE_OPENAI_DEPLOYMENT_SUPERVISOR / _SPECIALISTS / _AUXILIARY and
+  # AZURE_OPENAI_REASONING_EFFORT_SUPERVISOR / _SPECIALISTS / _AUXILIARY.
+  # A model needs list prices in the agent to be costed (gpt-6.2-sol, gpt-6.1-sol, gpt-6.1-terra, gpt-5.6-terra,
+  # gpt-6-luna, gpt-5.4); any other model costs 0 in the llm_usage records and the start-up log says so.
+  # roles:
+  #   supervisor:  { deployment: "gpt-6.2-sol",   reasoning_effort: "medium" }
+  #   specialists: { deployment: "gpt-6.1-terra", reasoning_effort: "medium" }
+  #   auxiliary:   { deployment: "gpt-6-luna",    reasoning_effort: "low" }
 
 # ---------------------------------------------------------------------------
 # Microsoft: SIEM, Graph, case backend (xdr). Same app registration for all three.
