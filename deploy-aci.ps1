@@ -27,6 +27,13 @@
 # Order (BL-122): the manifest is rendered and checked BEFORE the old container group is deleted. If the
 # create still fails, the rendered manifest stays on disk and the script prints the command that creates the
 # group from it.
+#
+# Limit on the create (BL-123): `az container create` can hang for ever (38 min on 2026-12-06: group Creating,
+# container "Waiting to run", no events). The script creates with --no-wait and polls provisioningState up to
+# $CreateTimeoutSec. On a timeout it prints the events, deletes the group and creates once more from the same
+# manifest; a second timeout stops the script. A hang costs at most about 2 x $CreateTimeoutSec.
+# Every run uploads $CustomerConfigPath (and $CustomerSecretFiles) to the share, so the file on the share is
+# overwritten with the local one each time.
 
 param(
     # Config file produced by Prepare-Tenant.ps1 (dot-sourced for all customer values).
@@ -36,8 +43,10 @@ param(
     [switch]$NonInteractive,
 
     # Resolve the pull mode, render the manifest and print its imageRegistryCredentials block (password
-    # redacted). Makes no az call, no network call, and creates, deletes and uploads nothing. The identity and
-    # storage values in the output are placeholders. The registry tenant is $AcrTenantId only (no lookup).
+    # redacted) and its identity block, then the registry tenant and where it came from. Creates, deletes and
+    # uploads nothing, and makes no network call. The one az call it may make is the read-only tenant lookup of the
+    # subscription in $AcrResourceId (BL-123), only when $AcrTenantId is empty and `az account show` says this
+    # login works; else it says the tenant was not looked up. The identity and storage values are placeholders.
     [switch]$RenderOnly
 )
 
@@ -173,6 +182,9 @@ $KeyVaultName          = ""
 $AcrResourceId         = ""
 $AcrTenantId           = ""
 $RoleWaitSeconds       = 30
+# BL-123: the limit on one `az container create` (poll provisioningState every $CreatePollSec seconds); 2 tries.
+$CreateTimeoutSec      = 600
+$CreatePollSec         = 15
 $SkipSecretNameCheck   = $false
 # BL-122: the manifest apiVersion. 2019-12-01 rejects an identity in imageRegistryCredentials
 # (InvalidImageRegistryCredentialType); 2021-10-01 accepts it and every other field this script writes.
@@ -234,6 +246,40 @@ function Test-AcrImage([string]$Mode, [string]$Server, [string]$RegistryName, [s
         Write-Warning "image check skipped: manifest request to $Server failed ($($_.Exception.Message))."
     }
     return ""
+}
+
+# Prints the group's and the container's events (what ACI says it is doing), or why there are none to print (BL-123).
+function Write-ContainerEvents([string]$Rg, [string]$Name) {
+    $ev = Get-AzValue @("container", "show", "--resource-group", $Rg, "--name", $Name, "--query", "{group:instanceView.events,containers:containers[].instanceView.events}", "--output", "json")
+    if (-not $ev) { Write-Host "    events: none could be read (the group may not exist or az failed)"; return }
+    Write-Host "    events of the group and its containers:"
+    Write-Host $ev
+}
+
+# Starts the create and waits for it, at most $TimeoutSec (BL-123). `az container create` itself can hang for ever, so it
+# only starts the create (--no-wait) and provisioningState says how it went. Returns @{ Result; ExitCode }, Result being
+# Succeeded, Failed, Timeout or CreateError (az refused to start the create). Prints the state each minute.
+# Elapsed time is the larger of polls x $PollSec and the clock, so a slow az call counts and a stubbed Start-Sleep still ends.
+function Invoke-ContainerCreate([string]$Rg, [string]$Name, [string]$YamlPath, [int]$TimeoutSec, [int]$PollSec) {
+    # Out-Null: this function returns the result object only.
+    az container create --resource-group $Rg --file $YamlPath --no-wait --output none | Out-Null
+    if ($LASTEXITCODE -ne 0) { return @{ Result = "CreateError"; ExitCode = $LASTEXITCODE } }
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $polls = 0
+    $nextReport = 60
+    while ($true) {
+        $state = Get-AzValue @("container", "show", "--resource-group", $Rg, "--name", $Name, "--query", "provisioningState", "--output", "tsv")
+        if ($state -eq "Succeeded") { return @{ Result = "Succeeded"; ExitCode = 0 } }
+        if ($state -eq "Failed") { return @{ Result = "Failed"; ExitCode = 0 } }
+        $elapsed = [Math]::Max($polls * $PollSec, $clock.Elapsed.TotalSeconds)
+        if ($elapsed -ge $TimeoutSec) { return @{ Result = "Timeout"; ExitCode = 0 } }
+        if ($elapsed -ge $nextReport) {
+            Write-Host "    $([int]($elapsed / 60)) min: provisioningState $(if ($state) { $state } else { '(group not visible yet)' }); limit $TimeoutSec s"
+            $nextReport += 60
+        }
+        Start-Sleep -Seconds $PollSec
+        $polls++
+    }
 }
 
 # Checks the rendered manifest text before anything is deleted. Returns the list of problems (empty = ok).
@@ -350,16 +396,27 @@ Write-Host "    License  : $(if (($BootstrapToken -or $UseVault) -and $Bootstrap
 # signed-in tenant). Unknown or different = password pull. Only reads here; nothing is created or changed.
 $IdentityTenantId = ""
 $RegistryTenantId = ""
+$RegistryTenantSource = ""
 if ($UseIdentity) {
     if ($RenderOnly) { $IdentityTenantId = $MsTenantId }
     else { $IdentityTenantId = Get-AzValue @("account", "show", "--query", "tenantId", "--output", "tsv") }
     $RegistryTenantId = $AcrTenantId
-    if (-not $RegistryTenantId -and $AcrResourceId -match '^/subscriptions/([^/]+)/' -and -not $RenderOnly) {
-        $RegistryTenantId = Get-AzValue @("account", "show", "--subscription", $Matches[1], "--query", "tenantId", "--output", "tsv")
+    if ($RegistryTenantId) { $RegistryTenantSource = "`$AcrTenantId" }
+    elseif ($AcrResourceId -match '^/subscriptions/([^/]+)/') {
+        $acrSubscription = $Matches[1]
+        # RenderOnly makes this one read-only call, and only when the login works (BL-123).
+        $azLoggedIn = $true
+        if ($RenderOnly) { $azLoggedIn = [bool](Get-AzValue @("account", "show", "--query", "tenantId", "--output", "tsv")) }
+        if ($azLoggedIn) {
+            $RegistryTenantId = Get-AzValue @("account", "show", "--subscription", $acrSubscription, "--query", "tenantId", "--output", "tsv")
+            if ($RegistryTenantId) { $RegistryTenantSource = "subscription $acrSubscription of `$AcrResourceId" }
+        } else {
+            $RegistryTenantSource = "not looked up: az is not logged in"
+        }
     }
     if (-not $RegistryTenantId -and -not $AcrResourceId -and -not $RenderOnly) {
         $found = Get-AzValue @("acr", "list", "--query", "[?loginServer=='$AcrLoginServer'].id | [0]", "--output", "tsv")
-        if ($found) { $AcrResourceId = $found; $RegistryTenantId = $IdentityTenantId }
+        if ($found) { $AcrResourceId = $found; $RegistryTenantId = $IdentityTenantId; $RegistryTenantSource = "the signed-in subscription (az acr list)" }
     }
 }
 $authMode = Resolve-AcrAuthMode $UseIdentity $RegistryTenantId $IdentityTenantId
@@ -692,6 +749,18 @@ $diagnostics
         Write-Host ""
         Write-Host "==> RenderOnly: nothing was created, deleted or uploaded. Rendered manifest (apiVersion $ManifestApiVersion):"
         Write-Host $regBlock.TrimEnd()
+        # BL-123: the identity block of the manifest, and which tenant each side of the pull decision is in.
+        $idBlock = [regex]::Match($yaml, '(?ms)^identity:
+?
+.*?(?=^properties:)').Value
+        if ($idBlock) { Write-Host $idBlock.TrimEnd() } else { Write-Host "identity: none (no ManagedIdentityName, no AssignManagedIdentity)" }
+        if ($UseIdentity) {
+            if ($RegistryTenantId) { Write-Host "    Registry tenant: $RegistryTenantId (from $RegistryTenantSource); identity tenant: $IdentityTenantId (MsTenantId)" }
+            else {
+                $why = if ($RegistryTenantSource) { " ($RegistryTenantSource)" } else { "" }
+                Write-Host "    Registry tenant: registry tenant unknown -> password pull$why"
+            }
+        } else { Write-Host "    Registry tenant: not needed (no ManagedIdentityName: password pull)" }
     } else {
         # Delete existing instance (ACI does not support in-place image updates)
         $existing = $null
@@ -703,17 +772,48 @@ $diagnostics
         }
         # From here the agent may be down: keep the manifest if the create fails.
         $createStarted = $true
-        az container create --resource-group $ResourceGroup --file $yamlPath --output none
-        if ($LASTEXITCODE -ne 0) {
-            $recovery = "az container create --resource-group $ResourceGroup --file `"$yamlPath`" --output none"
-            Write-Host ""
-            Write-Host "==> az container create FAILED (exit code $LASTEXITCODE). The old container group is gone; the rendered manifest is kept."
-            Write-Host "    Fix the cause (see the error above), then create the group from the saved manifest:"
-            Write-Host "    $recovery"
-            Write-Host "    The manifest holds the secrets ACI needs (registry password, storage key). Delete it afterwards: Remove-Item -Recurse -Force `"$work`""
-            throw "az container create failed (exit code $LASTEXITCODE). Recovery: $recovery"
+        $recovery = "az container create --resource-group $ResourceGroup --file `"$yamlPath`" --output none"
+        # After a Failed or hung create the group exists, so the recovery deletes it first.
+        $recoveryAfterGroup = "az container delete --resource-group $ResourceGroup --name $ContainerName --yes ; $recovery"
+        $attempt = 0
+        while (-not $deployed) {
+            $attempt++
+            Write-Host "==> Creating the container group (try $attempt of 2, limit $CreateTimeoutSec s) ..."
+            $res = Invoke-ContainerCreate $ResourceGroup $ContainerName $yamlPath $CreateTimeoutSec $CreatePollSec
+            if ($res.Result -eq "Succeeded") { $deployed = $true }
+            elseif ($res.Result -eq "CreateError") {
+                Write-Host ""
+                Write-Host "==> az container create FAILED (exit code $($res.ExitCode)). The old container group is gone; the rendered manifest is kept."
+                Write-Host "    Fix the cause (see the error above), then create the group from the saved manifest:"
+                Write-Host "    $recovery"
+                Write-Host "    The manifest holds the secrets ACI needs (registry password, storage key). Delete it afterwards: Remove-Item -Recurse -Force `"$work`""
+                throw "az container create failed (exit code $($res.ExitCode)). Recovery: $recovery"
+            }
+            elseif ($res.Result -eq "Failed") {
+                Write-Host ""
+                Write-Host "==> The container group went to provisioningState Failed. The rendered manifest is kept."
+                Write-ContainerEvents $ResourceGroup $ContainerName
+                Write-Host "    Fix the cause (see the events above), then delete the failed group and create it again from the saved manifest:"
+                Write-Host "    $recoveryAfterGroup"
+                Write-Host "    The manifest holds the secrets ACI needs (registry password, storage key). Delete it afterwards: Remove-Item -Recurse -Force `"$work`""
+                throw "container group provisioningState is Failed. Recovery: $recoveryAfterGroup"
+            }
+            else {
+                Write-Host ""
+                Write-Host "==> The create did not finish in $CreateTimeoutSec s (try $attempt of 2)."
+                Write-ContainerEvents $ResourceGroup $ContainerName
+                if ($attempt -ge 2) {
+                    Write-Host "    Second timeout: stopping. The hung group is left as it is; the rendered manifest is kept."
+                    Write-Host "    Look at the events above, then delete the group and create it again from the saved manifest:"
+                    Write-Host "    $recoveryAfterGroup"
+                    Write-Host "    The manifest holds the secrets ACI needs (registry password, storage key). Delete it afterwards: Remove-Item -Recurse -Force `"$work`""
+                    throw "az container create did not finish twice in $CreateTimeoutSec s. Recovery: $recoveryAfterGroup"
+                }
+                Write-Host "    Deleting the hung group and creating it once more from the same manifest ..."
+                az container delete --resource-group $ResourceGroup --name $ContainerName --yes
+                if ($LASTEXITCODE -ne 0) { throw "az container delete failed (exit code $LASTEXITCODE) after a create that did not finish; the manifest is kept. Recovery: $recoveryAfterGroup" }
+            }
         }
-        $deployed = $true
     }
 }
 finally {
